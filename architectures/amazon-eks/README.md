@@ -43,6 +43,27 @@ The root template is fetched by URL rather than deployed from the local file, be
 
 `PrimarySubnetAZ` has to be the Availability Zone of the capacity reservation: EFA traffic stays within one AZ. With a reservation the stack creates no placement group, because the reserved capacity is not inside a group the stack creates, and requiring one refuses instances the reservation still holds with `InsufficientInstanceCapacity`. The stack name becomes the cluster name. Expect 20 to 25 minutes; the CodeBuild bootstrap adds a few minutes plus the image pull time when `PrePullImage` is set, and a node image build runs alongside the cluster rather than after it, so it adds the difference between its own time and the cluster's.
 
+The cluster's Kubernetes API server endpoint is reachable from the whole internet by default, the same default EKS itself applies: only IAM/RBAC authentication stands between a request and the API once it arrives. Restricting `PublicAccessCidrs` to the CIDR blocks you actually call the API from adds a network-level check in front of that authentication.
+
+```bash
+IP=$(curl -s https://checkip.amazonaws.com)
+aws cloudformation create-stack \
+  --stack-name eks-gpu-cluster \
+  --template-url https://awsome-distributed-ai.s3.amazonaws.com/templates/amazon-eks/eks-gpu-cluster-deploy-all.yaml \
+  --capabilities CAPABILITY_IAM \
+  --region us-east-1 \
+  --parameters \
+    ParameterKey=PrimarySubnetAZ,ParameterValue=us-east-1a \
+    ParameterKey=SecondarySubnetAZ,ParameterValue=us-east-1b \
+    ParameterKey=GpuInstanceType,ParameterValue=g7e.12xlarge \
+    ParameterKey=GpuNodeCount,ParameterValue=2 \
+    ParameterKey=CapacityReservationId,ParameterValue=cr-0123456789abcdef0 \
+    ParameterKey=CapacityReservationType,ParameterValue=targeted-odcr \
+    ParameterKey=PublicAccessCidrs,ParameterValue="$IP/32"
+```
+
+Widening the list later, including back to `0.0.0.0/0`, is a `aws cloudformation update-stack` with a new `PublicAccessCidrs` value: EKS applies it to the running cluster in place, with no replacement and no downtime for existing nodes. A deploy that calls the API only from inside the VPC can instead disable public access entirely by setting `EndpointPublicAccess: false` on the `Cluster` resource in [`assets/eks-cluster.yaml`](./assets/eks-cluster.yaml); that is a template edit rather than a parameter, because it changes which other parameter (`PublicAccessCidrs` or a bastion/VPN path to the private endpoint) is required, and is out of scope for this parameter.
+
 After the stack completes:
 
 ```bash
@@ -190,6 +211,7 @@ The parameters below decide a deploy. [`docs/PARAMETERS.md`](./docs/PARAMETERS.m
 | `AdminRoleArn` | empty | Additional IAM principal that receives `AmazonEKSClusterAdminPolicy`; the stack creator always has it |
 | `VpcCidr` | `10.0.0.0/16` | VPC CIDR, split into three /20 subnets |
 | `ServiceIpv4Cidr` | `172.20.0.0/16` | CIDR the cluster allocates Service addresses from. Must not overlap `VpcCidr` |
+| `PublicAccessCidrs` | `0.0.0.0/0` | CIDR blocks allowed to reach the public Kubernetes API server endpoint. The default matches what EKS applies on its own when the list is empty. See section 2 for narrowing it |
 | `DeployFsxLustre` | `false` | `true` creates an FSx for Lustre filesystem and its CSI driver for model weights |
 | `GpuRootVolumeSize` | `300` | Root EBS volume in GiB. Inference images are large, and they land on the root volume unless containerd is pointed at the NVMe volume |
 

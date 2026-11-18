@@ -36,6 +36,7 @@ Metadata:
           - SystemInstanceType
           - AdminRoleArn
           - ServiceIpv4Cidr
+          - PublicAccessCidrs
       - Label:
           default: GPU capacity
         Parameters:
@@ -112,6 +113,16 @@ Parameters:
     Description: >-
       Instance type of the two system nodes that carry CoreDNS and other cluster services. Check that
       the Region offers it: a type that is not offered fails the node group with "Unsupported".
+  PublicAccessCidrs:
+    Type: CommaDelimitedList
+    Default: "0.0.0.0/0"
+    Description: >-
+      CIDR blocks allowed to reach the public Kubernetes API server endpoint; every other address
+      is refused before authentication runs. The default, 0.0.0.0/0, is also what EKS applies on
+      its own when the list is empty, so an existing deploy that upgrades to this parameter keeps
+      its current reachability unless the value is changed. Narrowing it to the CIDR you call the
+      API from is recommended: find it with `curl -s https://checkip.amazonaws.com` and pass
+      "$IP/32". This property updates the running cluster in place; it does not replace it.
   AdminRoleArn:
     Type: String
     Default: ""
@@ -392,6 +403,7 @@ Resources:
         SystemInstanceType: !Ref SystemInstanceType
         SystemAmiType: !Ref SystemAmiType
         ServiceIpv4Cidr: !Ref ServiceIpv4Cidr
+        PublicAccessCidrs: !Join [",", !Ref PublicAccessCidrs]
         FsxFileSystemId: !GetAtt PrerequisitesStack.Outputs.FsxFileSystemId
 
   GpuNodeGroupStack:

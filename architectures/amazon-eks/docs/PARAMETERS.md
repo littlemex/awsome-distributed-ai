@@ -23,6 +23,7 @@ the child stacks.
 | `HelmVersion`, `NvidiaDevicePluginChartVersion`, `EfaDevicePluginChartVersion` | String | `3.19.0`, `0.20.0`, `v0.5.32` | Passed through to `eks-add-gpu-nodegroup.yaml`; see its rows. Raising a chart version on a live cluster starts with Helm (README section 10) |
 | `SystemInstanceType` | String | `m7i.xlarge` | Instance type of the two system nodes. They carry CoreDNS and the node-feature-discovery master, which cannot run on a tainted GPU node. The default is the newest generation offered in every Region the GPU types appear in: a type the Region does not offer fails the node group with `Unsupported - The requested configuration is currently not supported`, which names neither the type nor the Region. Check with `aws ec2 describe-instance-type-offerings --location-type availability-zone --filters Name=instance-type,Values=$INSTANCE_TYPE Name=location,Values=$AZ` |
 | `ServiceIpv4Cidr` | String | `172.20.0.0/16` | CIDR the cluster allocates Service addresses from. Must not overlap `VpcCidr`. An input rather than a value left to EKS because a node group naming its own AMI has to repeat the value in its bootstrap configuration, and the value EKS picks on its own cannot be read back: `ServiceIpv6Cidr` is a readable cluster attribute and `ServiceIpv4Cidr` is not |
+| `PublicAccessCidrs` | CommaDelimitedList | `0.0.0.0/0` | CIDR blocks allowed to reach the public Kubernetes API server endpoint. The default matches what EKS applies on its own when the list is empty, so existing deploys that pick up this parameter keep their current reachability unless the value is changed. Recommended to narrow to the caller's own CIDR (see README section 2) |
 | `AdminRoleArn` | String | empty | An extra IAM principal that receives `AmazonEKSClusterAdminPolicy`. The principal that creates the stack always has it, so this is for the case where one principal provisions and another uses the cluster |
 
 ### GPU capacity
@@ -79,6 +80,7 @@ meaning as above.
 | `KubernetesVersion`, `AdminRoleArn`, `SystemInstanceType`, `SystemAmiType` | | | As above |
 | `SystemNodeCount` | Number | `2` | Number of nodes carrying CoreDNS and the node-feature-discovery master, neither of which can run on a tainted GPU node. Not exposed by the root template. Two so that replacing one node leaves the other serving; it does not spread CoreDNS, whose anti-affinity is a preference |
 | `ServiceIpv4Cidr` | String | `172.20.0.0/16` | As above |
+| `PublicAccessCidrs` | CommaDelimitedList | `0.0.0.0/0` | As above |
 | `PrivateSubnetId`, `ControlPlaneSubnetId`, `NodeSecurityGroupId` | ids | required | Outputs of the prerequisites stack |
 | `FsxFileSystemId` | String | empty | A non-empty value installs the FSx CSI driver add-on |
 

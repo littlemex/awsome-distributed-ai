@@ -35,6 +35,7 @@ Metadata:
           default: Cluster networking
         Parameters:
           - ServiceIpv4Cidr
+          - PublicAccessCidrs
       - Label:
           default: Shared storage for model weights (optional)
         Parameters:
@@ -101,6 +102,16 @@ Parameters:
       output it. Fixing it also forgoes the collision avoidance EKS applies when it picks, so the
       default is outside the private range the VPC templates draw from, and it must not overlap
       VpcCidr.
+  PublicAccessCidrs:
+    Type: CommaDelimitedList
+    Default: "0.0.0.0/0"
+    Description: >-
+      CIDR blocks allowed to reach the public Kubernetes API server endpoint; every other address
+      is refused before authentication runs. The default, 0.0.0.0/0, is also what EKS applies on
+      its own when the list is empty, so an existing deploy that upgrades to this parameter keeps
+      its current reachability unless the value is changed. Narrowing it to the CIDR you call the
+      API from is recommended: find it with `curl -s https://checkip.amazonaws.com` and pass
+      "$IP/32". This property updates the running cluster in place; it does not replace it.
   FsxFileSystemId:
     Type: String
     Default: ""
@@ -146,6 +157,7 @@ Resources:
           - !Ref NodeSecurityGroupId
         EndpointPublicAccess: true
         EndpointPrivateAccess: true
+        PublicAccessCidrs: !Ref PublicAccessCidrs
       Logging:
         ClusterLogging:
           EnabledTypes:
