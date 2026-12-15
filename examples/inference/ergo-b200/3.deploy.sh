@@ -108,10 +108,18 @@ router_file="routers/$ROUTER/$LAYOUT.yaml"
 VALIDATED="
 sglang sgl-router agg 1 8
 sglang sgl-router agg 2 8
+sglang sgl-router agg 3 8
 sglang sgl-router agg 4 4
+sglang sgl-router agg 4 8
+sglang sgl-router agg 8 4
 sglang sgl-router pd 1+1 4
 sglang sgl-router pd 1+1 8
+sglang sgl-router pd 1+2 8
+sglang sgl-router pd 1+3 8
 sglang sgl-router pd 2+2 4
+sglang sgl-router pd 2+2 8
+sglang sgl-router pd 3+3 4
+sglang sgl-router pd 4+4 4
 "
 check_validated() {
     local this="$ENGINE $ROUTER $shape $TP_SIZE"

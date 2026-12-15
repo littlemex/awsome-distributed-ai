@@ -38,10 +38,18 @@ The use case's files are not changed by this example.
 |---|---|---|---|---|---|---|
 | `sglang` | `sgl-router` | agg 1 | 8 | 1 | PASS | TODO-FILL |
 | `sglang` | `sgl-router` | agg 2 | 8 | 2 | PASS | PASS |
+| `sglang` | `sgl-router` | agg 3 | 8 | 3 | PASS | - |
 | `sglang` | `sgl-router` | agg 4 | 4 | 2 | PASS | PASS |
+| `sglang` | `sgl-router` | agg 4 | 8 | 4 | TODO-FILL | PASS |
+| `sglang` | `sgl-router` | agg 8 | 4 | 4 | PASS | - |
 | `sglang` | `sgl-router` | pd 1+1 | 4 | 2 | PASS; KV 83,892,480 B across nodes | TODO-FILL |
 | `sglang` | `sgl-router` | pd 1+1 | 8 | 2 | PASS; KV 83,898,880 B across nodes | PASS; KV 83,898,880 B across nodes |
+| `sglang` | `sgl-router` | pd 1+2 | 8 | 3 | PASS; KV 83,898,880 B across nodes | - |
+| `sglang` | `sgl-router` | pd 1+3 | 8 | 4 | PASS; KV 83,898,880 B across nodes | - |
 | `sglang` | `sgl-router` | pd 2+2 | 4 | 2 | PASS; KV 83,892,480 B within a node | PASS; KV 83,892,480 B within a node |
+| `sglang` | `sgl-router` | pd 2+2 | 8 | 4 | PASS; KV 83,898,880 B across nodes | PASS; KV 83,898,880 B across nodes |
+| `sglang` | `sgl-router` | pd 3+3 | 4 | 3 | PASS; KV 83,892,480 B within a node | - |
+| `sglang` | `sgl-router` | pd 4+4 | 4 | 4 | PASS; KV 83,892,480 B within a node | - |
 
 Not covered:
 
