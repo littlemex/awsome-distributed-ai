@@ -32,16 +32,16 @@ The use case's files are not changed by this example.
 
 ## Support matrix
 
-`./3.deploy.sh apply` accepts the rows below and refuses any other combination unless `ALLOW_UNVALIDATED=1` is set, which only prints a warning. Each row was deployed with `./3.deploy.sh apply` and checked with `./4.measure.sh smoke` on `p6-b200.48xlarge` nodes, `MOE_A2A_BACKEND=none` and `MEM_FRACTION_STATIC` unset; the result line is the check's verdict, and for PD the KV bytes are what the EFA counters of the engines' nodes moved for one verification request. They show that each layout serves correctly, not which is faster.
+`./3.deploy.sh apply` accepts the rows below and refuses any other combination unless `ALLOW_UNVALIDATED=1` is set, which only prints a warning. Each row was deployed with `./3.deploy.sh apply` and checked with `./4.measure.sh smoke`, and most also with `./4.measure.sh full`, on `p6-b200.48xlarge` nodes, `MOE_A2A_BACKEND=none` and `MEM_FRACTION_STATIC` unset; the result is the check's verdict, and for PD the KV bytes are what the EFA counters of the engines' nodes moved for one verification request, between a prefill and a decode engine that the scheduler placed on two nodes or on one. "Nodes used" is where the scheduler put the engines when the run was given that many nodes; a layout that fits on fewer nodes may still spread. They show that each layout serves correctly, not which is faster.
 
-| `ENGINE` | `ROUTER` | Layout | `TP_SIZE` | Nodes | `./4.measure.sh smoke` |
-|---|---|---|---|---|---|
-| `sglang` | `sgl-router` | agg 1 | 8 | 1 | TODO-FILL |
-| `sglang` | `sgl-router` | agg 2 | 8 | 2 | TODO-FILL |
-| `sglang` | `sgl-router` | agg 4 | 4 | 2 | TODO-FILL |
-| `sglang` | `sgl-router` | pd 1+1 | 4 | 1 | TODO-FILL |
-| `sglang` | `sgl-router` | pd 1+1 | 8 | 2 | TODO-FILL |
-| `sglang` | `sgl-router` | pd 2+2 | 4 | 2 | TODO-FILL |
+| `ENGINE` | `ROUTER` | Layout | `TP_SIZE` | Nodes used | `./4.measure.sh smoke` | `./4.measure.sh full` |
+|---|---|---|---|---|---|---|
+| `sglang` | `sgl-router` | agg 1 | 8 | 1 | PASS | TODO-FILL |
+| `sglang` | `sgl-router` | agg 2 | 8 | 2 | PASS | PASS |
+| `sglang` | `sgl-router` | agg 4 | 4 | 2 | PASS | PASS |
+| `sglang` | `sgl-router` | pd 1+1 | 4 | 2 | PASS; KV 83,892,480 B across nodes | TODO-FILL |
+| `sglang` | `sgl-router` | pd 1+1 | 8 | 2 | PASS; KV 83,898,880 B across nodes | PASS; KV 83,898,880 B across nodes |
+| `sglang` | `sgl-router` | pd 2+2 | 4 | 2 | PASS; KV 83,892,480 B within a node | PASS; KV 83,892,480 B within a node |
 
 Not covered:
 

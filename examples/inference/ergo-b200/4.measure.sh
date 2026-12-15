@@ -109,6 +109,8 @@ k delete job "$run" --ignore-not-found --wait=true > /dev/null
 # kubelet rotates a container's log file (10 MiB by default) and kubectl logs
 # without --follow returns only the current file, which loses the early calls
 # of a long run. Following also keeps earlier runs' lines out.
+# Where each engine ran, so the result says how many nodes the layout used.
+k get pods -l app=ergo-b200 -o custom-columns=POD:.metadata.name,ROLE:.metadata.labels.component,NODE:.spec.nodeName --no-headers > "$out/placement.txt"
 followers=()
 for p in $(k get pods -l app=ergo-b200 -o jsonpath='{.items[*].metadata.name}'); do
     c=$(k get pod "$p" -o jsonpath='{.spec.containers[0].name}')
