@@ -3,6 +3,7 @@ import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import tempfile
 import threading
 import time
 import unittest
@@ -104,6 +105,31 @@ class LabTests(unittest.TestCase):
             self.assertNotIn('--disaggregation-ib-device', engine['args'])
             self.assertEqual({x['name']: x['value'] for x in engine['env']}['SGLANG_DISAGGREGATION_NIXL_BACKEND'], 'LIBFABRIC')
             self.assertEqual(pod['preemptionPolicy'], 'Never')
+            self.assertNotIn('--log-requests', engine['args'])
+        c['log_requests'] = True
+        for worker in workers(render(c, 'disaggregated')):
+            args = worker['spec']['template']['spec']['containers'][0]['args']
+            self.assertEqual(args[args.index('--log-requests'):args.index('--log-requests') + 3], ['--log-requests', '--log-requests-level', '0'])
+
+    def test_a_staged_checkpoint_whose_tokenizer_class_only_the_engine_knows_loads_from_its_tokenizer_json(self):
+        from tokenizers import Tokenizer, models, pre_tokenizers
+        from transformers import AutoTokenizer, PreTrainedTokenizerFast
+        with tempfile.TemporaryDirectory() as d:
+            vocab = {w: i for i, w in enumerate(['<pad>', '<eos>', '<bos>', 'User:', 'Record', 'order', 'Assistant:'])}
+            t = Tokenizer(models.WordLevel(vocab, unk_token='<pad>'))
+            t.pre_tokenizer = pre_tokenizers.Whitespace()
+            t.save(str(Path(d) / 'tokenizer.json'))
+            (Path(d) / 'tokenizer_config.json').write_text(json.dumps({'tokenizer_class': 'ErgoTokenizer', 'bos_token': '<bos>', 'eos_token': '<eos>'}))
+            with self.assertRaises(ValueError):
+                AutoTokenizer.from_pretrained(d)
+            tok = tokenizer(d, 'local')
+            self.assertIsInstance(tok, PreTrainedTokenizerFast)
+            self.assertEqual((tok.bos_token, tok.eos_token), ('<bos>', '<eos>'))
+            self.assertEqual(tok.encode('Record order', add_special_tokens=False), [4, 5])
+        # A path that is not a staged checkpoint still fails, as it did before.
+        with self.assertRaises((OSError, ValueError)):
+            tokenizer('/nonexistent-local-checkpoint', 'local')
+
 
 if __name__ == '__main__':
     unittest.main()

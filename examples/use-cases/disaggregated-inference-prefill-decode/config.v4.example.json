@@ -15,6 +15,7 @@
   "context_length_tokens": 32768,
   "chunked_prefill_size_tokens": 8192,
   "disable_prefix_cache": false,
+  "log_requests": false,
   "tolerations": [
     {
       "key": "nvidia.com/gpu",

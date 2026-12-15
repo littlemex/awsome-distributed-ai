@@ -77,7 +77,7 @@ docker push "$LAB_ROUTER_IMAGE"
 cp config.example.json config.json
 ```
 
-Fill `context`, `namespace`, `image`, `router_image`, `instance_type`, `nodes`, and the GPU/EFA counts in `config.json`. `nodes` are Kubernetes hostname labels for resources allocated to this lab. Add only the tolerations needed for that allocation. The scripts disable preemption. A pending pod is a capacity or configuration finding; inspect its events rather than freeing occupied capacity.
+Fill `context`, `namespace`, `image`, `router_image`, `instance_type`, `nodes`, and the GPU/EFA counts in `config.json`. `nodes` are Kubernetes hostname labels for resources allocated to this lab. Add only the tolerations needed for that allocation. The scripts disable preemption. A pending pod is a capacity or configuration finding; inspect its events rather than freeing occupied capacity. `log_requests` set to `true` starts each engine with `--log-requests --log-requests-level 0`, which prints every request's `rid` on its lifecycle lines; [the in-cluster client](in-cluster/README.md) uses those lines to join each call record with the engine log. It is `false` by default.
 
 The engine requests `80Gi` of ephemeral storage and the CPU router requests `2Gi`. These are storage reservations, not measured application usage. Verify enough free container-image space on each target node before pulling; image downloads and unpacking can exceed the image layer sizes. An earlier Seoul attempt using the engine image for the router exhausted a system-node filesystem. The separate router image and explicit requests address that deployment error.
 
@@ -446,13 +446,17 @@ python3 5.collect.py --runs results/unified-b results/disaggregated-b --ttft-met
 
 `scoring.UNAVAILABLE`, a text that starts with `unavailable`, means a gap rule could not judge: in `summary.csv`, because that file has no complete per-chunk timing; in `qualified-rates.json`, because some file of the stack has none. The printed notices name those files; measure those rates again to judge them. A file that cannot be read, or whose call records give other values than its stored summary in the original lab's summary fields, cannot be interpreted, so it is left out and listed. `5.collect.py` exits non-zero when it leaves a file out; the other files are still written. When no file can be read, it writes nothing.
 
+## Measure another deployment from inside the cluster
+
+The same client can measure SGLang deployments this lab did not create, without `kubectl port-forward`. [`in-cluster/`](in-cluster) runs `4.ramp.py` as a Job next to the engines through [`in_cluster.py`](in_cluster.py), with the router's base URL as its only router-specific value, and `7.verify-transport.py --selector <labels>` inspects the running engine processes of any SGLang PD pods instead of reading `config.json`. Every call carries a `rid`, also sent as `X-Request-Id`, and `4.ramp.py` writes one JSONL line per planned call with that `rid` and wall-clock send, first-token and end times next to the unchanged JSON file, so a client record can be found in the router and engine logs. [`e2e_check.py`](e2e_check.py) checks one such run end to end: every call completed, the JSONL is complete, every `rid` is in the engine logs, the KV transfer moved the EFA counters, and `5.collect.py` scored the results.
+
 ## Cleanup and local checks
 
 Collect logs before switching deployments or cleaning up. Cleanup deletes only this lab's namespace and its named PriorityClass. Model files remain in the dedicated node cache for reuse; remove that dedicated path through your normal node-maintenance procedure if it is no longer needed. Delete any test ECR repository or test node infrastructure you created separately.
 
 ```bash
 ./9.cleanup.sh --config config.json
-python3 -m unittest -v test_lab test_scoring test_benchmark test_collect test_paired
+python3 -m unittest -v test_lab test_scoring test_benchmark test_collect test_paired test_in_cluster test_e2e_check test_verify_transport
 ```
 
 Common failures include insufficient scheduled GPU/EFA resources, missing EFA devices, incompatible host drivers, insufficient locked-memory permissions, blocked bootstrap TCP, incomplete image pulls, and version mismatches. Inspect pod events and engine logs first. Never treat a successful HTTP response on an unverified transport as an EFA result.

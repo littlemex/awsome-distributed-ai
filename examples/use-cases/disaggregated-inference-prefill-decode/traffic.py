@@ -4,18 +4,31 @@ import hashlib
 import json
 from pathlib import Path
 import random
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 MODEL = "deepseek-ai/DeepSeek-V2-Lite-Chat"
 REVISION = "85864749cd611b4353ce1decdb286193298f64c7"
 
 
 def tokenizer(model=MODEL, revision=REVISION):
-    return AutoTokenizer.from_pretrained(model, revision=revision, trust_remote_code=False)
+    try:
+        return AutoTokenizer.from_pretrained(model, revision=revision, trust_remote_code=False)
+    except ValueError:
+        # A staged checkpoint can name a tokenizer class that only its serving engine registers
+        # (Amazon Ergo's tokenizer_config.json says ErgoTokenizer). Its tokenizer.json holds the
+        # vocabulary and the special tokens, so the token IDs match the engine's; no remote code runs.
+        if not (Path(model) / "tokenizer.json").is_file():
+            raise
+        return PreTrainedTokenizerFast.from_pretrained(model)
 
 
 def tokens(tok, text):
     return tok.encode(text, add_special_tokens=False)
+
+
+def bos(tok):
+    # Some tokenizers (Qwen, for example) have no BOS token.
+    return tok.bos_token or ""
 
 
 def fill(tok, text, count):
@@ -32,7 +45,7 @@ def initial_prompt(tok, shape, task_id, run_nonce=""):
     if shape["name"].startswith("B"):
         # The nonce is before the document: per-rate warmup cannot cache the measured document.
         identity = hashlib.sha256(f"{run_nonce}:{task_id}".encode()).hexdigest()
-        prefix = tokens(tok, f"{tok.bos_token}User: Record {identity}. ")
+        prefix = tokens(tok, f"{bos(tok)}User: Record {identity}. ")
         suffix = tokens(tok, "\n\nAssistant:")
         count = shape["input_tokens"] - len(prefix) - len(suffix)
         assert count > 0
@@ -42,7 +55,7 @@ def initial_prompt(tok, shape, task_id, run_nonce=""):
     if random.Random(f"{shape['seed']}:{task_id}").random() >= shape["shared_system_fraction"]:
         unique = tokens(tok, f"Private task {run_nonce}:{task_id}. ")
         system = (unique + system)[:len(system)]
-    prefix = tokens(tok, tok.bos_token) + system + tokens(tok, f"\n\nUser: Investigate order {task_id}. ")
+    prefix = tokens(tok, bos(tok)) + system + tokens(tok, f"\n\nUser: Investigate order {task_id}. ")
     suffix = tokens(tok, "\n\nAssistant:")
     count = shape["first_input_tokens"] - len(prefix) - len(suffix)
     assert count > 0
@@ -51,7 +64,7 @@ def initial_prompt(tok, shape, task_id, run_nonce=""):
 
 def continuation(tok, shape, previous, answer, task_id, turn):
     # Append the actual answer before the next simulated tool observation. Never send turns concurrently.
-    response = tokens(tok, answer + tok.eos_token + f"User: Tool observation for order {task_id}, step {turn}: ")
+    response = tokens(tok, answer + (tok.eos_token or "") + f"User: Tool observation for order {task_id}, step {turn}: ")
     suffix = tokens(tok, "\n\nAssistant:")
     target = max(round(len(previous) / shape["prefix_overlap_target_fraction"]), len(previous) + len(response) + len(suffix) + 32)
     prompt = previous + response + fill(tok, shape["tool_observation"], target - len(previous) - len(response) - len(suffix)) + suffix

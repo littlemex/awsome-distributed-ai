@@ -52,6 +52,8 @@ def worker(c, name, node, role):
         args += ['--max-running-requests', '4', '--cuda-graph-max-bs-decode', '4', '--disable-custom-all-reduce', '--disable-flashinfer-autotune']
     if c.get("disable_prefix_cache"):
         args.append("--disable-radix-cache")
+    if c.get("log_requests"):
+        args += ["--log-requests", "--log-requests-level", "0"]
     if role != "unified":
         args += ["--disaggregation-mode", role, "--disaggregation-transfer-backend", "nixl"]
         if role == "prefill":

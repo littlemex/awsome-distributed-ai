@@ -3,13 +3,15 @@ FROM lmsysorg/sglang:v0.5.12.post1-cu130@sha256:ceaf8b16e02d165143633ac228bbb994
 ARG EFA_VERSION=1.47.0
 # The nixl stub otherwise pulls the CUDA 12 distribution; keep the CUDA 13 pair.
 RUN python3 -m pip install --no-deps --force-reinstall nixl==1.1.0 nixl-cu13==1.1.0
+# --no-verify skips the installer's EFA ping test. It tests the build host, not the image, and fails
+# inside the build container on a host with EFA devices; 7.verify-transport.py checks EFA at run time.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends pciutils=1:3.10.0-2build1 environment-modules=5.4.0-1 tcl=8.6.14build1 \
  && cd /tmp \
  && curl -fSsLO https://s3-us-west-2.amazonaws.com/aws-efa-installer/aws-efa-installer-${EFA_VERSION}.tar.gz \
  && tar -xf aws-efa-installer-${EFA_VERSION}.tar.gz \
  && cd aws-efa-installer \
- && ./efa_installer.sh -y --skip-kmod -g \
+ && ./efa_installer.sh -y --skip-kmod -g --no-verify \
  && apt-get clean \
  && rm -rf /var/lib/apt/lists/* /tmp/aws-efa-installer*
 ENV PATH="/opt/amazon/efa/bin:/opt/amazon/openmpi/bin:$PATH"
