@@ -5,16 +5,18 @@
 # Remove everything steps 2 to 4 created in the namespace: the engines, the
 # router, the harness Job, its ConfigMap and RBAC, the EFA counter readers and
 # the weight stagers. Reads no other setting: everything carries one of the
-# labels below. The weights staged on the nodes' NVMe stay where they are, so
-# a later ./2.stage-model.sh skips the copy; remove <NVME_HOST_PATH>/models on
-# the nodes to free that space.
+# labels below. Kept on purpose: the weights staged on the nodes' NVMe (a
+# later ./2.stage-model.sh skips the copy; remove <NVME_HOST_PATH>/models on
+# the nodes to free that space), the stager's ServiceAccount, which may carry
+# a Pod Identity association, and the namespace.
 #
 # Usage:
 #   ./5.cleanup.sh
 
 set -euo pipefail
-NAMESPACE=${NAMESPACE:-$(kubectl config view --minify -o jsonpath='{..namespace}')}
-NAMESPACE=${NAMESPACE:-default}
+# The one script that deletes: it takes the namespace only from NAMESPACE,
+# never from the kubeconfig, so a new shell cannot point it elsewhere.
+NAMESPACE=${NAMESPACE:?set NAMESPACE to the namespace of steps 2 to 4}
 k() { kubectl -n "$NAMESPACE" "$@"; }
 echo "5.cleanup.sh: deleting in context $(kubectl config current-context), namespace $NAMESPACE" >&2
 

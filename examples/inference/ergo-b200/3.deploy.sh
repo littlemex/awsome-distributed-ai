@@ -53,6 +53,8 @@ is_word_or_empty() { [ -z "$1" ] || is_word "$1"; }
 
 case "$TP_SIZE" in 4|8) ;; *) die "TP_SIZE must be 4 or 8";; esac
 CPU_PER_ENGINE=${CPU_PER_ENGINE:-32}
+SCHEDULE_TIMEOUT=${SCHEDULE_TIMEOUT:-120}
+is_count "$SCHEDULE_TIMEOUT" || die "SCHEDULE_TIMEOUT must be a positive integer"
 MEMORY_PER_ENGINE=${MEMORY_PER_ENGINE:-256Gi}
 TOLERATIONS=${TOLERATIONS:-'[{key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}]'}
 is_count "$CPU_PER_ENGINE" || die "CPU_PER_ENGINE must be a positive integer"
@@ -96,12 +98,13 @@ case "$LAYOUT" in
 esac
 engine_file="engines/$ENGINE/engine.yaml"
 router_file="routers/$ROUTER/$LAYOUT.yaml"
-[ -f "$SCRIPT_DIR/$engine_file" ] || die "no engine template $engine_file (ENGINE is sglang)"
-[ -f "$SCRIPT_DIR/$router_file" ] || die "no router template $router_file (ROUTER is sgl-router)"
+[ -f "$SCRIPT_DIR/$engine_file" ] || die "no engine template $engine_file (this version ships ENGINE=sglang)"
+[ -f "$SCRIPT_DIR/$router_file" ] || die "no router template $router_file (this version ships ROUTER=sgl-router)"
 
 # The layouts run end to end on p6-b200, one per line: engine, router, layout,
-# replicas, TP_SIZE. The README's support matrix lists the same rows. Any other
-# layout is refused unless ALLOW_UNVALIDATED=1, which only prints a warning.
+# replicas, TP_SIZE. The README's support matrix lists the same rows. apply
+# refuses any other layout unless ALLOW_UNVALIDATED=1, which only prints a
+# warning; render prints any layout.
 VALIDATED="
 sglang sgl-router agg 1 8
 sglang sgl-router agg 2 8
@@ -110,12 +113,13 @@ sglang sgl-router pd 1+1 4
 sglang sgl-router pd 1+1 8
 sglang sgl-router pd 2+2 4
 "
-this="$ENGINE $ROUTER $shape $TP_SIZE"
-if ! grep -qx "$this" <<<"$VALIDATED"; then
+check_validated() {
+    local this="$ENGINE $ROUTER $shape $TP_SIZE"
+    grep -qx "$this" <<<"$VALIDATED" && return 0
     [ "${ALLOW_UNVALIDATED:-}" = 1 ] \
         || die "\"$this\" (engine, router, layout, replicas, TP_SIZE) has not been run end to end; see the README's support matrix, or set ALLOW_UNVALIDATED=1 to try it"
     echo "3.deploy.sh: WARNING: \"$this\" has not been run end to end; ALLOW_UNVALIDATED=1 lets it through" >&2
-fi
+}
 
 # The manifests' placeholders are ${TPL_<name>}; only those are substituted.
 # These are the values 3.deploy.sh itself owns and has validated above.
@@ -134,7 +138,7 @@ done
 # the same name through, unset as empty, and only checks that the value
 # cannot break the YAML.
 for n in $(cat "$SCRIPT_DIR/$engine_file" "$SCRIPT_DIR/$router_file" | grep -o '\${TPL_[A-Z0-9_]*}' | sed 's/^\${TPL_//; s/}$//' | sort -u); do
-    [[ " $PER_ROLE $(echo $NAMES) " == *" $n "* ]] && continue
+    [[ " $PER_ROLE ${NAMES//$'\n'/ } " == *" $n "* ]] && continue
     is_word_or_empty "${!n:-}" || die "$n has characters outside [A-Za-z0-9._:/@-]"
     export "TPL_$n=${!n:-}"
     VARS="$VARS \${TPL_$n}"
@@ -142,14 +146,9 @@ done
 # The llm-d.ai/role value for one engine role (see the engine template).
 llmd_role() { case "$1" in agg) echo prefill-decode ;; *) echo "$1" ;; esac; }
 
-# envsubst over one template, refusing any placeholder left unfilled.
-subst() {
-    local text leftover
-    text=$(envsubst "$VARS" < "$SCRIPT_DIR/$1")
-    leftover=$(grep -o '\${TPL_[A-Z0-9_]*}' <<<"$text" | sort -u | tr '\n' ' ' || true)
-    [ -z "$leftover" ] || die "unrendered placeholders in $1: $leftover"
-    printf '%s\n' "$text"
-}
+# envsubst over one template. VARS names every placeholder of the two
+# templates, so none is left unfilled.
+subst() { envsubst "$VARS" < "$SCRIPT_DIR/$1"; }
 
 render() {
     local pair role
@@ -204,7 +203,7 @@ node_capacity_ok() {
 # PodScheduled message or termination message verbatim, and how to recover
 # from the manifests saved at $1.
 wait_for_schedule() {
-    local backup=$1 deadline unscheduled terminated
+    local backup=$1 want=$2 deadline unscheduled terminated placed
     # A pod of a Deployment that is being replaced still holds its GPUs
     # while it shuts down; the clock starts once none is left.
     local gone_by=$(($(date +%s) + 600))
@@ -222,7 +221,12 @@ wait_for_schedule() {
         unscheduled=$(k get pods -l 'app in (ergo-b200, ergo-b200-router)' \
             -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{range .status.conditions[?(@.type=="PodScheduled")]}{.status}{"\t"}{.message}{end}{"\n"}{end}' |
             awk -F '\t' '$2 != "True"')
-        [ -n "$unscheduled" ] || return 0
+        # Pods that exist, are not shutting down, and are placed: the gate
+        # also waits for the Deployment controllers to create them.
+        placed=$(k get pods -l 'app in (ergo-b200, ergo-b200-router)' \
+            -o jsonpath='{range .items[*]}{.metadata.deletionTimestamp}{"\t"}{range .status.conditions[?(@.type=="PodScheduled")]}{.status}{end}{"\n"}{end}' |
+            awk -F '\t' '$1 == "" && $2 == "True"' | wc -l)
+        [ -n "$unscheduled" ] || [ "$placed" -lt "$want" ] || return 0
         [ "$(date +%s)" -lt "$deadline" ] || break
         sleep 5
     done
@@ -230,34 +234,21 @@ wait_for_schedule() {
         echo "3.deploy.sh: a new pod's container exited:" >&2
         echo "$terminated" >&2
     else
-        echo "3.deploy.sh: not every new pod was placed within ${SCHEDULE_TIMEOUT}s:" >&2
-        echo "$unscheduled" >&2
+        echo "3.deploy.sh: not every new pod was placed within ${SCHEDULE_TIMEOUT}s ($placed of $want placed):" >&2
+        [ -z "$unscheduled" ] || echo "$unscheduled" >&2
     fi
     if [ -n "$backup" ]; then
         echo "3.deploy.sh: the previous layout's manifests were saved to $backup" >&2
-        echo "3.deploy.sh: kubectl apply -n \"$NAMESPACE\" -f \"$backup\" to go back, or ./5.cleanup.sh to give up" >&2
+        echo "3.deploy.sh: to go back: kubectl -n \"$NAMESPACE\" delete deployment,service -l app=ergo-b200 && kubectl -n \"$NAMESPACE\" apply -f \"$backup\"; or ./5.cleanup.sh to give up" >&2
     else
         echo "3.deploy.sh: nothing was deployed before this apply; ./5.cleanup.sh to clean up" >&2
     fi
     exit 1
 }
-# Informational only: the gate above passing means pods are scheduled, not
-# that their wait-for-weights init container is done. Lists nodes still
-# missing the .staged marker (see ./2.stage-model.sh).
-warn_unstaged_weights() {
-    local waiting
-    waiting=$(k get pods -l 'app in (ergo-b200, ergo-b200-router)' \
-        -o jsonpath='{range .items[*]}{.spec.nodeName}{"\t"}{range .status.initContainerStatuses[?(@.name=="wait-for-weights")]}{.state.waiting.reason}{end}{"\n"}{end}' |
-        awk -F '\t' '$2 != "" {print $1}' | sort -u)
-    [ -z "$waiting" ] || {
-        echo "3.deploy.sh: these nodes have not finished staging the weights (./2.stage-model.sh):" >&2
-        echo "$waiting" >&2
-    }
-}
-
 case "$action" in
     render) render ;;
     apply)
+        check_validated
         need=$(engines_needed)
         node_capacity_ok "$need" \
             || die "not enough GPUs: needs $need engines of $TP_SIZE GPUs, even on nodes it may use that are completely empty; nothing was changed"
@@ -268,11 +259,10 @@ case "$action" in
         # Saved so a failed scheduling gate below can be undone with one
         # kubectl apply; named after the namespace, readable by this user only.
         tmp=${TMPDIR:-/tmp}
-        backup="${tmp%/}/ergo-b200-backup-${NAMESPACE}.yaml"
+        backup=$(mktemp "${tmp%/}/ergo-b200-backup-${NAMESPACE}.XXXXXX")
         # Each object's last-applied configuration, not its live state, so the
         # file can be applied again after the objects are gone.
-        (umask 077
-         k get deployment,service -l 'app in (ergo-b200, ergo-b200-router)' \
+        (k get deployment,service -l 'app in (ergo-b200, ergo-b200-router)' \
              -o jsonpath='{range .items[*]}{.metadata.annotations.kubectl\.kubernetes\.io/last-applied-configuration}{"\n"}{end}' |
              awk 'NF {items = items sep $0; sep = ","} END {printf "{\"apiVersion\": \"v1\", \"kind\": \"List\", \"items\": [%s]}\n", items}' > "$backup")
         # An empty namespace has no previous layout to go back to.
@@ -286,9 +276,6 @@ case "$action" in
         k delete deployment,service -l "app=ergo-b200,component notin (${keep%,})" --ignore-not-found
         k delete deployment -l "app=ergo-b200,tp-size!=${TP_SIZE}" --ignore-not-found
         k apply -f "$out"
-        SCHEDULE_TIMEOUT=${SCHEDULE_TIMEOUT:-120}
-        is_count "$SCHEDULE_TIMEOUT" || die "SCHEDULE_TIMEOUT must be a positive integer"
-        wait_for_schedule "$backup"
-        warn_unstaged_weights
+        wait_for_schedule "$backup" $((need + 1))
         ;;
 esac

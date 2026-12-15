@@ -4,8 +4,7 @@
 # Generic model pre-stager from Amazon S3: copies one model directory from an
 # S3 prefix to every matching node's local NVMe with the AWS CLI, so the serving pods
 # read weights from fast local disk. Use it when the weights are mirrored to S3
-# once (large checkpoints, many nodes); ./download-model-daemonset.yaml is the
-# Hugging Face Hub variant.
+# once (large checkpoints, many nodes).
 #
 # The model lands in plain directory layout at <nvme>/models/${MODEL_NAME},
 # which the serving manifests that use this stager mount at /models and load
@@ -15,7 +14,7 @@
 # The pod reads S3 with the credentials of the ${STAGER_SERVICE_ACCOUNT}
 # ServiceAccount (default model-stager), which ../2.stage-model.sh creates if the
 # namespace does not have it yet; give it read access to the prefix with an EKS
-# Pod Identity association (see README.md, "Pre-stage model weights from S3"). The pod is Ready only once the copy is verified and the marker
+# Pod Identity association (see the example's README, Prerequisites). The pod is Ready only once the copy is verified and the marker
 # written, so `kubectl rollout status daemonset/model-stager-<name>` waits for
 # the copy on every node.
 #
@@ -39,7 +38,7 @@ spec:
         model: ${MODEL_STAGER_SUFFIX}
     spec:
       serviceAccountName: ${STAGER_SERVICE_ACCOUNT}
-      # Same OR over the two instance-type spellings as the HF downloader.
+      # Either spelling of the instance type (HyperPod's ml. prefix or not).
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -111,7 +110,8 @@ spec:
                 for f in "$dst"/**; do
                   if [ -f "$f" ] && [ "${f##*/}" != .staged ]; then files=$((files + 1)); fi
                 done
-                want=$(grep -c . <<< "$listing")
+                # Keys ending in / are S3 console "folders", which sync does not copy.
+                want=$(grep -vc '/$' <<< "$listing" || true)
                 if [ "$files" -eq 0 ] || [ "$files" -ne "$want" ]; then
                   echo "Staging FAILED: $files of $want objects in $dst" >&2
                   exit 1

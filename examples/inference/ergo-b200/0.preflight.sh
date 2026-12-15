@@ -3,10 +3,10 @@
 # SPDX-License-Identifier: MIT-0
 #
 # Check, before deploying, that the cluster and this machine have what a
-# single-node example needs, and exit non-zero naming every missing piece.
+# this example needs, and exit non-zero naming every missing piece.
 #
 # Usage:
-#   ./preflight.sh <INSTANCE_TYPE> <GPUS> <EFA_DEVICES> [TOOL...]
+#   ./0.preflight.sh <INSTANCE_TYPE> <GPUS> <EFA_DEVICES> [TOOL...]
 #
 #   INSTANCE_TYPE  node type the example runs on (the ml.-prefixed HyperPod
 #                  spelling is accepted too)
@@ -15,7 +15,8 @@
 #                  (0 when the example does not use EFA)
 #   TOOL           commands that must be on this machine's PATH
 #
-# What it checks, against the current kubectl context and namespace:
+# What it checks, against the current kubectl context and NAMESPACE (default
+# the context's namespace, else default):
 #   - the API server answers and you may create Deployments in the namespace
 #   - at least one node of INSTANCE_TYPE is Ready and advertises GPUS GPUs
 #     and EFA_DEVICES EFA devices, which needs the NVIDIA device plugin, the
@@ -25,7 +26,7 @@
 #     WARN lines and do not fail the check.
 #
 # Example:
-#   ./preflight.sh p6-b200.48xlarge 8 8 envsubst git python3.12
+#   ./0.preflight.sh p6-b200.48xlarge 8 8 envsubst aws docker
 
 set -uo pipefail
 
@@ -51,7 +52,7 @@ if ! kubectl version --request-timeout=20s >/dev/null 2>&1; then
     fail "API server: kubectl cannot reach the current context ($(kubectl config current-context 2>/dev/null || echo none))"
     exit 1
 fi
-namespace="$(kubectl config view --minify -o jsonpath='{..namespace}')"
+namespace="${NAMESPACE:-$(kubectl config view --minify -o jsonpath='{..namespace}')}"
 namespace="${namespace:-default}"
 pass "API server: context $(kubectl config current-context), namespace ${namespace}"
 if [[ "$(kubectl auth can-i create deployments -n "${namespace}" 2>/dev/null)" == yes ]]; then

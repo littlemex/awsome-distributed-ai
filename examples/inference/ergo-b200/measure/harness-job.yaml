@@ -14,8 +14,7 @@
 # ROUTER_URL is the only value that names the router: the same Job measures
 # sgl-router (http://<router-service>:30080) or llm-d (http://<gateway-service>:80).
 # Results land in /results; the pod stays alive for HOLD_S seconds afterwards
-# so they can be copied out:
-#   kubectl cp <pod>:/results ./results
+# so that ../4.measure.sh can check them in the pod and copy them out.
 #
 # Rendered by ../4.measure.sh with envsubst over its own variable list.
 ---
@@ -103,11 +102,12 @@ spec:
         - name: VERIFY_ARGS
           value: "${VERIFY_ARGS}"
         # kubectl for verify_transport.py, refused unless its SHA-256 matches
-        # https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl.sha256.
+        # https://dl.k8s.io/release/v1.35.0/bin/linux/amd64/kubectl.sha256, the
+        # minor version of the validated cluster.
         - name: KUBECTL_VERSION
-          value: "v1.37.0"
+          value: "v1.35.0"
         - name: KUBECTL_SHA256
-          value: "6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f"
+          value: "a2e984a18a0c063279d692533031c1eff93a262afcc0afdc517375432d060989"
         - name: HOLD_S
           value: "3600"
         - name: POD_NAMESPACE
@@ -150,10 +150,9 @@ spec:
           name: ergo-harness
       - name: results
         emptyDir: {}
-      # The node directory the engines stage checkpoints in. DirectoryOrCreate, as
-      # for the engines, so the Job also starts when TOKENIZER_MODEL is a Hugging
-      # Face id and the node has no staged checkpoint.
+      # The node directory the weights are staged in; the traffic generator reads
+      # the tokenizer from the staged checkpoint (TOKENIZER_MODEL).
       - name: models
         hostPath:
           path: ${NVME_HOST_PATH}/models
-          type: DirectoryOrCreate
+          type: Directory

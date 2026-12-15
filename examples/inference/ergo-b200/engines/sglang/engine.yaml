@@ -172,7 +172,7 @@ spec:
           value: "${TPL_SERVED_MODEL_NAME}"
         - name: TP_SIZE
           value: "${TPL_TP_SIZE}"
-        # Engine tunables: 3.deploy.sh passes these through unvalidated (the
+        # Engine tunables: 3.deploy.sh passes these through, checking only that a value cannot break the YAML (the
         # README's Settings table has their defaults); this container's own
         # entrypoint script below validates and derives from them.
         - name: KV_CACHE_DTYPE

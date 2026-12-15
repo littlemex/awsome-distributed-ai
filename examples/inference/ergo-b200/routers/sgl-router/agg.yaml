@@ -5,17 +5,17 @@
 # finds the engines through Kubernetes service discovery: it watches
 # EndpointSlices in its namespace and adds every ready endpoint whose slice
 # labels (copied from the engine Service) match --selector. Its sibling,
-# pd.yaml, is identical except for that selector, because sgl-router's
-# PD mode is not a flag: it is on whenever both --prefill-selector and
-# --decode-selector are given instead.
+# pd.yaml, differs only in the selector flags and its --decode-policy,
+# because sgl-router's PD mode is not a flag: it is on whenever both
+# --prefill-selector and --decode-selector are given instead.
 #
 # The router runs on a GPU node next to the engines for one reason: it reads
 # the tokenizer from the same staged model directory, so a private checkpoint
 # never needs a Hugging Face download. It requests no GPU and no EFA device.
 ---
-# Entry point: clients talk to ergo-b200-router:30080. The measurement Job of
-# examples/use-cases/disaggregated-inference-prefill-decode takes this URL as
-# its only router-specific value.
+# Entry point: clients talk to ergo-b200-router:30080. The measurement Job
+# (../../measure/harness-job.yaml) takes this URL as its only router-specific
+# value.
 apiVersion: v1
 kind: Service
 metadata:
@@ -116,7 +116,7 @@ spec:
       # stager has not finished waits instead of failing on a missing file.
       initContainers:
       - name: wait-for-weights
-        image: ${TPL_SGLANG_IMAGE}
+        image: ${TPL_ENGINE_IMAGE}
         imagePullPolicy: IfNotPresent
         command: ["/bin/sh", "-c"]
         args:

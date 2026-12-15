@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Check one in-cluster harness run end to end; exit non-zero on the first kind of failure found.
+"""Check one in-cluster harness run end to end; run every check and exit non-zero if any failed.
 
-Reads the directory copied out of the harness Job (README.md) and checks:
+Reads the harness Job's /results (../4.measure.sh runs it in the harness pod) and checks:
   harness     harness.json records the traffic and ramp steps (and verify-transport with --transport),
               and every step exited 0
   completed   there is one <rate>-measured.json for every rate the recorded ramp step was given, and in
