@@ -93,7 +93,7 @@ if [ "$layout" = pd ]; then
     # from hostNetwork readers, as the engines run on the pod network.
     export VERIFY_SELECTOR=app=ergo-b200 COUNTER_SELECTOR=app=efa-counter-reader
     k apply -f "$M/harness-verify-rbac.yaml" > /dev/null
-    # The readers run on the host network; they go when this script exits,
+    # The readers run on the host network; the EXIT trap below removes them
     # whether the measurement passed, failed or stopped early. A Job that
     # failed is kept for inspection: it holds no GPU and ends after HOLD_S.
     trap 'k delete daemonset efa-counter-reader --ignore-not-found > /dev/null 2>&1 || true' EXIT
@@ -105,8 +105,18 @@ fi
 JOB_VARS='${HARNESS_JOB_NAME} ${ROUTER_URL} ${INSTANCE_TYPE} ${NVME_HOST_PATH} ${TOKENIZER_MODEL} ${TOKENIZER_REVISION} ${GENERATOR} ${VERIFY_SELECTOR} ${COUNTER_SELECTOR} ${VERIFY_ARGS} ${RAMP_ARGS} ${TOLERATIONS} ${NODE_NAME_EXPR}'
 envsubst "$JOB_VARS" < "$M/harness-job.yaml" > "$out/job.yaml"
 k delete job "$run" --ignore-not-found --wait=true > /dev/null
-# Engine log lines from here on are this run's; earlier runs stay out.
-since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# Every engine pod's log, followed from now until the harness is done: the
+# kubelet rotates a container's log file (10 MiB by default) and kubectl logs
+# without --follow returns only the current file, which loses the early calls
+# of a long run. Following also keeps earlier runs' lines out.
+followers=()
+for p in $(k get pods -l app=ergo-b200 -o jsonpath='{.items[*].metadata.name}'); do
+    c=$(k get pod "$p" -o jsonpath='{.spec.containers[0].name}')
+    k logs -f "$p" -c "$c" --since=1s > "$out/$p.log" 2> "$out/$p.log.err" &
+    followers+=($!)
+done
+stop_followers() { [ "${#followers[@]}" -eq 0 ] || kill "${followers[@]}" 2>/dev/null || true; }
+trap 'stop_followers; k delete daemonset efa-counter-reader --ignore-not-found > /dev/null 2>&1 || true' EXIT
 k apply -f "$out/job.yaml" > /dev/null
 
 # The Job prints "[harness] DONE rc=<n>" when its steps are over and then holds
@@ -126,15 +136,22 @@ done
 grep '^\[harness\] DONE' "$out/harness.log" >&2
 pod=$(k get pod -l "job-name=$run" -o jsonpath='{.items[0].metadata.name}')
 
-# Every engine pod's log, while the engines still run, kept per pod and joined
-# per role: e2e_check.py requires every completed call's request id in each log
-# it is given, and a call reaches one engine of each role, not every engine.
+# The followed logs, joined per role: e2e_check.py requires every completed
+# call's request id in each log it is given, and a call reaches one engine of
+# each role, not every engine. A follower that stopped early (its pod
+# restarted, or the stream dropped) is reported; the join then shows the gap.
+sleep 5
+stop_followers
+for p in $(k get pods -l app=ergo-b200 -o jsonpath='{.items[*].metadata.name}'); do
+    if [ -s "$out/$p.log.err" ]; then
+        echo "4.measure.sh: following $p's log:" >&2
+        cat "$out/$p.log.err" >&2
+    fi
+done
 logs=()
 for role in $components; do
     : > "$out/$role.log"
     for p in $(k get pods -l "app=ergo-b200,component=$role" -o jsonpath='{.items[*].metadata.name}'); do
-        c=$(k get pod "$p" -o jsonpath='{.spec.containers[0].name}')
-        k logs "$p" -c "$c" --since-time="$since" > "$out/$p.log"
         cat "$out/$p.log" >> "$out/$role.log"
     done
     k exec -i "$pod" -- sh -c "cat > /tmp/$role.log" < "$out/$role.log"
