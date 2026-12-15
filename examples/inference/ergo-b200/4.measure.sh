@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+#
+# Send open-loop load through the router of the layout ./3.deploy.sh applied,
+# from a Job inside the cluster (measure/harness-job.yaml), and check the run
+# end to end (measure/e2e_check.py).
+#
+# Usage:
+#   ./4.measure.sh smoke   one rate for 30 s: is the layout serving, and for
+#                          LAYOUT=pd, did the KV cache cross EFA
+#   ./4.measure.sh full    the rates of MEASURE_RATES, MEASURE_DURATION_S each
+#
+# Results land in RESULTS_DIR/<run name>/ (default ./results): the harness's
+# files, the engine logs, collected/ (summary.csv) and check.jsonl. The last
+# line printed is the check's verdict, {"result": "PASS"} or {"result": "FAIL"},
+# and the exit status follows it. Scoring and checking run in the harness pod,
+# so this script needs only kubectl and envsubst.
+
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+M="$SCRIPT_DIR/measure"
+
+usage() {
+    echo "Usage: $0 smoke|full" >&2
+    exit 2
+}
+die() { echo "4.measure.sh: $*" >&2; exit 1; }
+
+mode=${1:-}
+case "$mode" in
+    smoke) rates=${MEASURE_RATES:-1}; duration=${MEASURE_DURATION_S:-30} ;;
+    full) rates=${MEASURE_RATES:-0.5 1 2 4}; duration=${MEASURE_DURATION_S:-120} ;;
+    *) usage ;;
+esac
+
+NAMESPACE=${NAMESPACE:-$(kubectl config view --minify -o jsonpath='{..namespace}')}
+NAMESPACE=${NAMESPACE:-default}
+k() { kubectl -n "$NAMESPACE" "$@"; }
+
+for v in INSTANCE_TYPE NVME_HOST_PATH MODEL_NAME; do
+    [ -n "${!v:-}" ] || die "$v is not set"
+done
+TOLERATIONS=${TOLERATIONS:-'[{key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}]'}
+[[ "$TOLERATIONS" == \[*\] ]] || die "TOLERATIONS must be a YAML flow list, [...]"
+if [ -n "${NODE_NAMES:-}" ]; then
+    [[ "$NODE_NAMES" =~ ^[a-z0-9.-]+(,[a-z0-9.-]+)*$ ]] || die "NODE_NAMES must be comma-separated node names"
+    NODE_NAME_EXPR="- {key: kubernetes.io/hostname, operator: In, values: [\"${NODE_NAMES//,/\", \"}\"]}"
+else
+    NODE_NAME_EXPR=""
+fi
+for r in $rates; do
+    [[ "$r" =~ ^[0-9]+(\.[0-9]+)?$ && ! "$r" =~ ^0+(\.0+)?$ ]] || die "MEASURE_RATES must be positive numbers"
+done
+[[ "$duration" =~ ^[1-9][0-9]*$ ]] || die "MEASURE_DURATION_S must be a positive integer"
+MEASURE_TIMEOUT_S=${MEASURE_TIMEOUT_S:-7200}
+[[ "$MEASURE_TIMEOUT_S" =~ ^[1-9][0-9]*$ ]] || die "MEASURE_TIMEOUT_S must be a positive integer"
+
+# The running layout, from the engine Deployments 3.deploy.sh labels: this
+# script renders no engine template and reads no LAYOUT setting.
+k get service ergo-b200-router > /dev/null || die "no router Service; run ./3.deploy.sh apply first"
+k rollout status deployment -l 'app in (ergo-b200, ergo-b200-router)' --timeout=5m > /dev/null \
+    || die "the engines or the router are not ready"
+components=$(k get deployment -l app=ergo-b200 -o jsonpath='{.items[*].metadata.labels.component}') \
+    || die "cannot list the engine Deployments"
+if [[ " $components " == *" prefill "* ]]; then layout=pd; arch=disaggregated; else layout=agg; arch=unified; fi
+gpus=$(k get pods -l app=ergo-b200 -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.resources.requests.nvidia\.com/gpu}{"\n"}{end}{end}' |
+    awk '{s += $1} END {print s + 0}')
+[ "$gpus" -gt 0 ] || die "the engine pods request no GPUs"
+region=$(k get pods -l app=ergo-b200 -o jsonpath='{.items[0].spec.nodeName}' |
+    xargs -I{} kubectl get node {} -o jsonpath='{.metadata.labels.topology\.kubernetes\.io/region}' 2>/dev/null || true)
+region=${region:-${AWS_REGION:-unknown}}
+
+run=${RUN_NAME:-ergo-$layout-$(date +%Y%m%d%H%M%S)}
+[[ "$run" =~ ^[a-z0-9]([a-z0-9-]{0,50}[a-z0-9])?$ ]] || die "RUN_NAME must be a lowercase DNS label of at most 52 characters"
+out="${RESULTS_DIR:-./results}/$run"
+mkdir -p "$out"
+echo "4.measure.sh: $mode run $run, $layout layout on $gpus GPUs, namespace $NAMESPACE, rates $rates for ${duration}s each" >&2
+
+# The harness code, as a ConfigMap of measure/ without its tests. Created, not
+# applied: kubectl apply would store the whole content again in an annotation.
+k delete configmap ergo-harness --ignore-not-found > /dev/null
+(cd "$M" && k create configmap ergo-harness \
+    $(ls *.py requirements.txt shape-*.json | grep -v '^test_' | sed 's/^/--from-file=/') > /dev/null)
+
+export HARNESS_JOB_NAME=$run INSTANCE_TYPE NVME_HOST_PATH TOLERATIONS NODE_NAME_EXPR
+export ROUTER_URL=http://ergo-b200-router:30080 TOKENIZER_MODEL=/models/$MODEL_NAME TOKENIZER_REVISION=
+export GENERATOR=generate_agentic.py VERIFY_ARGS=
+export RAMP_ARGS="--architecture $arch --instance-type $INSTANCE_TYPE --region $region --evidence-scope mechanism-validation --gpus $gpus --rates $rates --duration-s $duration"
+if [ "$layout" = pd ]; then
+    # verify_transport.py reads the engines' launch plans and the EFA RDMA byte
+    # counters of their nodes before and after one request; the counters come
+    # from hostNetwork readers, as the engines run on the pod network.
+    export VERIFY_SELECTOR=app=ergo-b200 COUNTER_SELECTOR=app=efa-counter-reader
+    k apply -f "$M/harness-verify-rbac.yaml" > /dev/null
+    envsubst '${INSTANCE_TYPE} ${TOLERATIONS} ${NODE_NAME_EXPR}' < "$M/efa-counter-reader.yaml" | k apply -f - > /dev/null
+    k rollout status daemonset/efa-counter-reader --timeout=10m > /dev/null
+else
+    export VERIFY_SELECTOR= COUNTER_SELECTOR=
+fi
+JOB_VARS='${HARNESS_JOB_NAME} ${ROUTER_URL} ${INSTANCE_TYPE} ${NVME_HOST_PATH} ${TOKENIZER_MODEL} ${TOKENIZER_REVISION} ${GENERATOR} ${VERIFY_SELECTOR} ${COUNTER_SELECTOR} ${VERIFY_ARGS} ${RAMP_ARGS} ${TOLERATIONS} ${NODE_NAME_EXPR}'
+envsubst "$JOB_VARS" < "$M/harness-job.yaml" > "$out/job.yaml"
+k delete job "$run" --ignore-not-found --wait=true > /dev/null
+k apply -f "$out/job.yaml" > /dev/null
+
+# The Job prints "[harness] DONE rc=<n>" when its steps are over and then holds
+# /results; a failed pod before that line, or the deadline, stops the wait.
+deadline=$(($(date +%s) + MEASURE_TIMEOUT_S))
+until k logs "job/$run" > "$out/harness.log" 2>/dev/null && grep -q '^\[harness\] DONE' "$out/harness.log"; do
+    if [ "$(k get job "$run" -o jsonpath='{.status.failed}')" = 1 ]; then
+        tail -n 30 "$out/harness.log" >&2
+        die "the harness Job failed before its steps were over"
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+        k describe pod -l "job-name=$run" >&2 || true
+        die "the harness did not finish within ${MEASURE_TIMEOUT_S}s"
+    fi
+    sleep 30
+done
+grep '^\[harness\] DONE' "$out/harness.log" >&2
+pod=$(k get pod -l "job-name=$run" -o jsonpath='{.items[0].metadata.name}')
+
+# Every engine pod's log, while the engines still run: e2e_check.py looks up
+# every completed call's request id in them.
+logs=()
+for p in $(k get pods -l app=ergo-b200 -o jsonpath='{.items[*].metadata.name}'); do
+    c=$(k get pod "$p" -o jsonpath='{.spec.containers[0].name}')
+    k logs "$p" -c "$c" --tail=-1 > "$out/$p.log"
+    k exec -i "$pod" -- sh -c "cat > /tmp/$p.log" < "$out/$p.log"
+    logs+=(--engine-log "/tmp/$p.log")
+done
+check=(python3 e2e_check.py --results /results "${logs[@]}" --collected /results/collected)
+[ "$layout" = pd ] && check+=(--transport)
+k exec "$pod" -- sh -c 'cd /harness && python3 collect.py --runs /results --output /results/collected' > "$out/collect.log" 2>&1 \
+    || { tail -n 20 "$out/collect.log" >&2; die "collect.py failed"; }
+rc=0
+k exec "$pod" -- sh -c "cd /harness && $(printf '%q ' "${check[@]}")" > "$out/check.jsonl" || rc=$?
+
+# The results, file by file with a retry: a dropped exec stream would leave a
+# truncated copy, and gzip -t catches that.
+for f in $(k exec "$pod" -- sh -c 'cd /results && find . -type f | sed "s#^\./##"'); do
+    mkdir -p "$out/$(dirname "$f")"
+    ok=
+    for try in 1 2 3; do
+        if k exec "$pod" -- gzip -c "/results/$f" > "$out/$f.gz" && gzip -t "$out/$f.gz" 2>/dev/null; then
+            gunzip -f "$out/$f.gz"; ok=1; break
+        fi
+        sleep 10
+    done
+    [ -n "$ok" ] || { echo "4.measure.sh: could not copy $f" >&2; rc=1; }
+done
+[ "$layout" = pd ] && k delete daemonset efa-counter-reader --ignore-not-found > /dev/null
+k delete job "$run" --ignore-not-found > /dev/null
+
+echo "4.measure.sh: results in $out" >&2
+grep '"check"' "$out/check.jsonl" >&2 || true
+tail -n 1 "$out/check.jsonl"
+exit "$rc"

@@ -26,6 +26,8 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: ergo-harness
+  labels:
+    app: ergo-harness
 ---
 apiVersion: batch/v1
 kind: Job

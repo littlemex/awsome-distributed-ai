@@ -12,7 +12,7 @@
 # requests no GPU or EFA device; it only sleeps until verify_transport.py
 # execs a short Python reader into it.
 #
-#   envsubst '${INSTANCE_TYPE} ${TOLERATIONS} ${NODE_NAME_EXPR}' < efa-counter-reader.yaml | kubectl apply -f -
+# ../4.measure.sh renders and applies it for a pd layout, and deletes it after the run.
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:

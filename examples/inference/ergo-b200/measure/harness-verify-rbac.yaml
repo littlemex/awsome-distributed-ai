@@ -6,13 +6,14 @@
 # checks and EFA counter snapshots. The ramp itself needs no API access, so a
 # Job without VERIFY_SELECTOR runs without this Role.
 #
-# Apply in the namespace of the engines and the Job (no variables to render):
-#   kubectl apply -f harness-verify-rbac.yaml
+# ../4.measure.sh applies it for a pd layout (no variables to render).
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: ergo-harness
+  labels:
+    app: ergo-harness
 rules:
 - apiGroups: [""]
   resources: ["pods"]
@@ -25,6 +26,8 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: ergo-harness
+  labels:
+    app: ergo-harness
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
