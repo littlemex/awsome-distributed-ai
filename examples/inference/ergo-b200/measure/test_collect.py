@@ -1,4 +1,4 @@
-"""5.collect.py through its main()."""
+"""collect.py through its main()."""
 import contextlib
 import csv
 import importlib.util
@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 from scoring import UNAVAILABLE, client_check, summarize
 
-spec = importlib.util.spec_from_file_location('collect', '5.collect.py')
+spec = importlib.util.spec_from_file_location('collect', 'collect.py')
 collect = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(collect)
 
@@ -31,7 +31,7 @@ def _run(directory, architecture, rate, rows, seed=345, rates=None, duration_s=1
 
 
 def _collect(out, *runs, extra=()):
-    argv = ['5.collect.py', '--runs', *map(str, runs), '--output', str(out), *extra]
+    argv = ['collect.py', '--runs', *map(str, runs), '--output', str(out), *extra]
     printed = io.StringIO()
     with patch('sys.argv', argv), contextlib.redirect_stdout(printed):
         collect.main()
@@ -186,6 +186,24 @@ class CollectTests(unittest.TestCase):
             _, _, printed = _collect(Path(d) / 'out', u, dis)
         self.assertIn('B-long-context: duration_s differs', printed)
         self.assertIn('traffic_sha256 unknown for disaggregated', printed)
+
+    def test_a_harness_results_directory_is_scored_like_a_laptop_ramp(self):
+        # The in-cluster Job leaves the JSONL, traffic, summary, transport and driver files next to the ramp
+        # files; only <rate>-measured.json is scored, and the per-call rid and wall-clock fields change nothing.
+        records = [dict(_call(10), rid=f'run-task-{i}-t0', scheduled_send_unix_s=1.0, actual_send_unix_s=1.0, first_token_unix_s=1.1, end_unix_s=2.0)
+                   for i in range(10)]
+        with tempfile.TemporaryDirectory() as d:
+            run = _run(d, 'disaggregated', 1, records)
+            plain = _run(d, 'disaggregated', 1, [_call(10)] * 10, name='plain')
+            for name in ('1-measured.jsonl', 'ramp-summary.jsonl', 'traffic.json', 'verify-transport.json', 'harness.json'):
+                (run / name).write_text('{"not": "a ramp file"}\n')
+            rows, _, printed = _collect(Path(d) / 'out', run)
+            reference, _, _ = _collect(Path(d) / 'ref', plain)
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn('left out', printed)
+        drop = ('source',)
+        self.assertEqual({k: v for k, v in rows[0].items() if k not in drop}, {k: v for k, v in reference[0].items() if k not in drop})
+
 
 if __name__ == '__main__':
     unittest.main()
