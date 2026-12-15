@@ -36,7 +36,7 @@ The use case's files are not changed by this example.
 
 | `ENGINE` | `ROUTER` | Layout | `TP_SIZE` | Nodes used | `./4.measure.sh smoke` | `./4.measure.sh full` |
 |---|---|---|---|---|---|---|
-| `sglang` | `sgl-router` | agg 1 | 8 | 1 | PASS | TODO-FILL |
+| `sglang` | `sgl-router` | agg 1 | 8 | 1 | PASS | PASS |
 | `sglang` | `sgl-router` | agg 2 | 8 | 2 | PASS | PASS |
 | `sglang` | `sgl-router` | agg 3 | 8 | 3 | PASS | - |
 | `sglang` | `sgl-router` | agg 4 | 4 | 2 | PASS | PASS |

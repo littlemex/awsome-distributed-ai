@@ -167,7 +167,8 @@ rc=0
 k exec "$pod" -- sh -c "cd /harness && $(printf '%q ' "${check[@]}")" > "$out/check.jsonl" || rc=$?
 
 # The results, file by file with a retry: a dropped exec stream would leave a
-# truncated copy, and gzip -t catches that.
+# truncated copy, and gzip -t catches that. The waits grow so that a short
+# outage of the API server connection does not lose a file.
 for f in $(k exec "$pod" -- sh -c 'cd /results && find . -type f | sed "s#^\./##"'); do
     mkdir -p "$out/$(dirname "$f")"
     ok=
@@ -175,7 +176,7 @@ for f in $(k exec "$pod" -- sh -c 'cd /results && find . -type f | sed "s#^\./##
         if k exec "$pod" -- gzip -c "/results/$f" > "$out/$f.gz" && gzip -t "$out/$f.gz" 2>/dev/null; then
             gunzip -f "$out/$f.gz"; ok=1; break
         fi
-        sleep 10
+        sleep $((try * 15))
     done
     [ -n "$ok" ] || { echo "4.measure.sh: could not copy $f" >&2; rc=1; }
 done
