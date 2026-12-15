@@ -40,7 +40,7 @@ The use case's files are not changed by this example.
 | `sglang` | `sgl-router` | agg 2 | 8 | 2 | PASS | PASS |
 | `sglang` | `sgl-router` | agg 3 | 8 | 3 | PASS | - |
 | `sglang` | `sgl-router` | agg 4 | 4 | 2 | PASS | PASS |
-| `sglang` | `sgl-router` | agg 4 | 8 | 4 | TODO-FILL | PASS |
+| `sglang` | `sgl-router` | agg 4 | 8 | 4 | PASS | PASS |
 | `sglang` | `sgl-router` | agg 8 | 4 | 4 | PASS | - |
 | `sglang` | `sgl-router` | pd 1+1 | 4 | 2 | PASS; KV 83,892,480 B across nodes | TODO-FILL |
 | `sglang` | `sgl-router` | pd 1+1 | 8 | 2 | PASS; KV 83,898,880 B across nodes | PASS; KV 83,898,880 B across nodes |
