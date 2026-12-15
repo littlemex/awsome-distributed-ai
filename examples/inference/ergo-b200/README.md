@@ -223,7 +223,7 @@ Three settings come with it. A decode engine runs every batch through a captured
 | EFA installer | 1.52.0 (aws-ofi-nccl 1.23.0, NGC package) |
 | NCCL | 2.31.2 |
 | sgl-router | `lmsysorg/sgl-router@sha256:461d547638d07c7f6097d4809823239bc932a58b3af869fb3e2a4f548dee969f` (v0.1.0) |
-| Harness | `python:3.12.12-slim-bookworm` by digest, kubectl v1.35.0 |
+| Harness | `python:3.12.12-slim-bookworm` by digest, kubectl v1.36.8, which [supports](https://kubernetes.io/releases/version-skew-policy/#kubectl) API servers 1.35 to 1.37 |
 | Kubernetes | 1.35 |
 | NVIDIA driver | 595.112.07 |
 

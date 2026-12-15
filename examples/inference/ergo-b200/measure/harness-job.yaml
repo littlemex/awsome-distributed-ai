@@ -102,12 +102,13 @@ spec:
         - name: VERIFY_ARGS
           value: "${VERIFY_ARGS}"
         # kubectl for verify_transport.py, refused unless its SHA-256 matches
-        # https://dl.k8s.io/release/v1.35.0/bin/linux/amd64/kubectl.sha256, the
-        # minor version of the validated cluster.
+        # https://dl.k8s.io/release/v1.36.8/bin/linux/amd64/kubectl.sha256.
+        # kubectl is supported within one minor version of the API server, so
+        # the newest 1.36 patch serves clusters from 1.35 to 1.37.
         - name: KUBECTL_VERSION
-          value: "v1.35.0"
+          value: "v1.36.8"
         - name: KUBECTL_SHA256
-          value: "a2e984a18a0c063279d692533031c1eff93a262afcc0afdc517375432d060989"
+          value: "ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d"
         - name: HOLD_S
           value: "3600"
         - name: POD_NAMESPACE
