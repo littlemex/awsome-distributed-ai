@@ -225,7 +225,7 @@ wait_for_schedule() {
         # also waits for the Deployment controllers to create them.
         placed=$(k get pods -l 'app in (ergo-b200, ergo-b200-router)' \
             -o jsonpath='{range .items[*]}{.metadata.deletionTimestamp}{"\t"}{range .status.conditions[?(@.type=="PodScheduled")]}{.status}{end}{"\n"}{end}' |
-            awk -F '\t' '$1 == "" && $2 == "True"' | wc -l)
+            awk -F '\t' '$1 == "" && $2 == "True" {n++} END {print n + 0}')
         [ -n "$unscheduled" ] || [ "$placed" -lt "$want" ] || return 0
         [ "$(date +%s)" -lt "$deadline" ] || break
         sleep 5
