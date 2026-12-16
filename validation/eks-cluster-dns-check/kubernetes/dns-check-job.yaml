@@ -1,0 +1,40 @@
+# In-cluster DNS check: resolves the Kubernetes API service from a pod and prints one result line.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dns-check
+  labels:
+    app.kubernetes.io/name: dns-check
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 240
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dns-check
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: check
+          image: public.ecr.aws/docker/library/busybox:1.37.0
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -e
+              name=kubernetes.default.svc.cluster.local
+              nslookup "$name" >/tmp/out 2>&1 || { cat /tmp/out; echo "DNS_CHECK FAIL $name"; exit 1; }
+              cat /tmp/out
+              echo "DNS_CHECK PASS $name"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 64Mi}
