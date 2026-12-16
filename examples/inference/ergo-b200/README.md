@@ -32,7 +32,7 @@ The use case's files are not changed by this example.
 
 ## Support matrix
 
-`./3.deploy.sh apply` accepts the rows below and refuses any other combination unless `ALLOW_UNVALIDATED=1` is set, which only prints a warning. Each row was deployed with `./3.deploy.sh apply` and checked with `./4.measure.sh smoke`, and most also with `./4.measure.sh full`, on `p6-b200.48xlarge` nodes, `MOE_A2A_BACKEND=none` and `MEM_FRACTION_STATIC` unset; the result is the check's verdict, and for PD the KV bytes are what the EFA counters of the engines' nodes moved for one verification request, between a prefill and a decode engine that the scheduler placed on two nodes or on one. "Nodes used" is where the scheduler put the engines when the run was given that many nodes; a layout that fits on fewer nodes may still spread. They show that each layout serves correctly, not which is faster.
+`./3.deploy.sh apply` deploys any replica counts at `TP_SIZE` 4 or 8; whether a layout fits is decided by the scheduler on the nodes you give it. The rows below are the layouts this example was run with, on one to four nodes. Each row was deployed with `./3.deploy.sh apply` and checked with `./4.measure.sh smoke`, and most also with `./4.measure.sh full`, on `p6-b200.48xlarge` nodes, `MOE_A2A_BACKEND=none` and `MEM_FRACTION_STATIC` unset; the result is the check's verdict, and for PD the KV bytes are what the EFA counters of the engines' nodes moved for one verification request, between a prefill and a decode engine that the scheduler placed on two nodes or on one. "Nodes used" is where the scheduler put the engines when the run was given that many nodes; a layout that fits on fewer nodes may still spread. They show that each layout serves correctly, not which is faster.
 
 | `ENGINE` | `ROUTER` | Layout | `TP_SIZE` | Nodes used | `./4.measure.sh smoke` | `./4.measure.sh full` |
 |---|---|---|---|---|---|---|
@@ -42,7 +42,7 @@ The use case's files are not changed by this example.
 | `sglang` | `sgl-router` | agg 4 | 4 | 2 | PASS | PASS |
 | `sglang` | `sgl-router` | agg 4 | 8 | 4 | PASS | PASS |
 | `sglang` | `sgl-router` | agg 8 | 4 | 4 | PASS | - |
-| `sglang` | `sgl-router` | pd 1+1 | 4 | 2 | PASS; KV 83,892,480 B across nodes | TODO-FILL |
+| `sglang` | `sgl-router` | pd 1+1 | 4 | 2 | PASS; KV 83,892,480 B across nodes | PASS; KV 83,892,480 B across nodes |
 | `sglang` | `sgl-router` | pd 1+1 | 8 | 2 | PASS; KV 83,898,880 B across nodes | PASS; KV 83,898,880 B across nodes |
 | `sglang` | `sgl-router` | pd 1+2 | 8 | 3 | PASS; KV 83,898,880 B across nodes | - |
 | `sglang` | `sgl-router` | pd 1+3 | 8 | 4 | PASS; KV 83,898,880 B across nodes | - |
@@ -55,7 +55,7 @@ Not covered:
 
 | Item | Status |
 |---|---|
-| Replica counts and `TP_SIZE` combinations outside the rows above | Refused by `apply`; set `ALLOW_UNVALIDATED=1` to try. The check is on the layout, not on the number of nodes it lands on |
+| Layouts outside the rows above, and more than four nodes | Deployed by `apply` like any other; not run here |
 | `MOE_A2A_BACKEND=deepep_v2` | Selectable; not in the matrix |
 | The steps below without `TOLERATIONS` and `NODE_NAMES`, on GPU nodes that carry only the `nvidia.com/gpu` taint | Rendered only; the nodes used carry two more taints and are shared, so every run set both |
 | A cluster created from [`architectures/amazon-eks`](../../../architectures/amazon-eks), or SageMaker HyperPod EKS | Not run. HyperPod is expected to work with `NVME_HOST_PATH=/opt/dlami/nvme` |
@@ -194,7 +194,6 @@ What stays: the staged weights on each node's NVMe under `NVME_HOST_PATH/models`
 | `LAYOUT` | (required) | `agg` or `pd` |
 | `AGG_REPLICAS` / `PREFILL_REPLICAS`, `DECODE_REPLICAS` | (required) | Engines per role |
 | `TP_SIZE` | (required) | GPUs per engine, `4` or `8`; `ep-size` follows it. `8` is one engine per node, `4` is two. Ergo does not fit on fewer GPUs |
-| `ALLOW_UNVALIDATED` | unset | `1` lets `apply` deploy a combination outside the [support matrix](#support-matrix), with a warning |
 | `NAMESPACE` | the kubeconfig's current-context namespace, else `default` | Namespace every script targets |
 | `SCHEDULE_TIMEOUT` | `120` | `apply` only: seconds to wait for every new pod to be scheduled before failing, counted once the replaced pods are gone (up to 600 s more) |
 | `MEM_FRACTION_STATIC` | `auto` | See [Memory](#memory); a fraction pins `--mem-fraction-static` on every engine |
@@ -239,7 +238,6 @@ Three settings come with it. A decode engine runs every batch through a captured
 
 | Symptom | Cause and fix |
 |---|---|
-| `./3.deploy.sh apply` stops with `has not been run end to end` | The combination is outside the [support matrix](#support-matrix). Set `ALLOW_UNVALIDATED=1` to try it |
 | An engine pod stays in `Init` and its `wait-for-weights` log repeats `waiting` | The weights are not staged on that node. Check that a stager pod runs on the node and is Ready; the stager needs the same `TOLERATIONS` and `NODE_NAMES` as the engines |
 | A stager pod fails with `Staging FAILED: ... is the instance-store NVMe mounted there?` | `NVME_HOST_PATH` is on the root volume or is not mounted. Mount the instance store there (see [Prerequisites](#prerequisites)) |
 | Engine pods stay `Pending` with `didn't match pod topology spread constraints` | Fewer free nodes than engines of one role. Set `NODE_NAMES` to nodes this layout may use, or lower the replica count |

@@ -86,13 +86,11 @@ case "$LAYOUT" in
     agg)
         is_count "${AGG_REPLICAS:-}" || die "AGG_REPLICAS must be a positive integer"
         roles="agg:$AGG_REPLICAS"
-        shape="agg $AGG_REPLICAS"
         ;;
     pd)
         is_count "${PREFILL_REPLICAS:-}" && is_count "${DECODE_REPLICAS:-}" \
             || die "PREFILL_REPLICAS and DECODE_REPLICAS must be positive integers"
         roles="prefill:$PREFILL_REPLICAS decode:$DECODE_REPLICAS"
-        shape="pd $PREFILL_REPLICAS+$DECODE_REPLICAS"
         ;;
     *) die "LAYOUT must be agg or pd" ;;
 esac
@@ -101,36 +99,8 @@ router_file="routers/$ROUTER/$LAYOUT.yaml"
 [ -f "$SCRIPT_DIR/$engine_file" ] || die "no engine template $engine_file (this version ships ENGINE=sglang)"
 [ -f "$SCRIPT_DIR/$router_file" ] || die "no router template $router_file (this version ships ROUTER=sgl-router)"
 
-# The layouts run end to end on p6-b200, one per line: engine, router, layout,
-# replicas, TP_SIZE. The README's support matrix lists the same rows. apply
-# refuses any other layout unless ALLOW_UNVALIDATED=1, which only prints a
-# warning; render prints any layout.
-VALIDATED="
-sglang sgl-router agg 1 8
-sglang sgl-router agg 2 8
-sglang sgl-router agg 3 8
-sglang sgl-router agg 4 4
-sglang sgl-router agg 4 8
-sglang sgl-router agg 8 4
-sglang sgl-router pd 1+1 4
-sglang sgl-router pd 1+1 8
-sglang sgl-router pd 1+2 8
-sglang sgl-router pd 1+3 8
-sglang sgl-router pd 2+2 4
-sglang sgl-router pd 2+2 8
-sglang sgl-router pd 3+3 4
-sglang sgl-router pd 4+4 4
-"
-check_validated() {
-    local this="$ENGINE $ROUTER $shape $TP_SIZE"
-    grep -qx "$this" <<<"$VALIDATED" && return 0
-    [ "${ALLOW_UNVALIDATED:-}" = 1 ] \
-        || die "\"$this\" (engine, router, layout, replicas, TP_SIZE) has not been run end to end; see the README's support matrix, or set ALLOW_UNVALIDATED=1 to try it"
-    echo "3.deploy.sh: WARNING: \"$this\" has not been run end to end; ALLOW_UNVALIDATED=1 lets it through" >&2
-}
-
 # The manifests' placeholders are ${TPL_<name>}; only those are substituted.
-# These are the values 3.deploy.sh itself owns and has validated above.
+# These are the values 3.deploy.sh itself owns and has checked above.
 NAMES="ENGINE_IMAGE ROUTER_IMAGE NVME_HOST_PATH INSTANCE_TYPE MODEL_NAME SERVED_MODEL_NAME
 TP_SIZE CPU_PER_ENGINE MEMORY_PER_ENGINE TOLERATIONS ROUTER_TOLERATIONS NODE_NAME_EXPR"
 PER_ROLE="ROLE REPLICAS LLMD_ROLE"
@@ -256,7 +226,6 @@ wait_for_schedule() {
 case "$action" in
     render) render ;;
     apply)
-        check_validated
         need=$(engines_needed)
         node_capacity_ok "$need" \
             || die "not enough GPUs: needs $need engines of $TP_SIZE GPUs, even on nodes it may use that are completely empty; nothing was changed"
