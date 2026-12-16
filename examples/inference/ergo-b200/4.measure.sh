@@ -105,19 +105,43 @@ fi
 JOB_VARS='${HARNESS_JOB_NAME} ${ROUTER_URL} ${INSTANCE_TYPE} ${NVME_HOST_PATH} ${TOKENIZER_MODEL} ${TOKENIZER_REVISION} ${GENERATOR} ${VERIFY_SELECTOR} ${COUNTER_SELECTOR} ${VERIFY_ARGS} ${RAMP_ARGS} ${TOLERATIONS} ${NODE_NAME_EXPR}'
 envsubst "$JOB_VARS" < "$M/harness-job.yaml" > "$out/job.yaml"
 k delete job "$run" --ignore-not-found --wait=true > /dev/null
+# Where each engine ran, so the result says how many nodes the layout used.
+k get pods -l app=ergo-b200 -o custom-columns=POD:.metadata.name,ROLE:.metadata.labels.component,NODE:.spec.nodeName --no-headers > "$out/placement.txt"
 # Every engine pod's log, followed from now until the harness is done: the
 # kubelet rotates a container's log file (10 MiB by default) and kubectl logs
 # without --follow returns only the current file, which loses the early calls
-# of a long run. Following also keeps earlier runs' lines out.
-# Where each engine ran, so the result says how many nodes the layout used.
-k get pods -l app=ergo-b200 -o custom-columns=POD:.metadata.name,ROLE:.metadata.labels.component,NODE:.spec.nodeName --no-headers > "$out/placement.txt"
+# of a long run. Following also keeps earlier runs' lines out. A stream that
+# drops (a reset connection to the API server, a restarted container) is
+# followed again from 10 seconds before the last moment it was delivering
+# lines, however long the connection stayed down; the repeated lines do not
+# change the join, which looks for each request id, not for how often it
+# appears.
+follow_log() {
+    local since=1s last size
+    last=$(date +%s)
+    : >> "$out/$1.log"
+    until [ -e "$out/.stop-followers" ]; do
+        size=$(( $(wc -c < "$out/$1.log") ))
+        k logs -f "$1" -c "$2" --since="$since" >> "$out/$1.log" 2>> "$out/$1.log.err" || true
+        [ $(( $(wc -c < "$out/$1.log") )) -eq "$size" ] || last=$(date +%s)
+        since=$(( $(date +%s) - last + 10 ))s
+        sleep 2
+    done
+}
+rm -f "$out/.stop-followers"
 followers=()
 for p in $(k get pods -l app=ergo-b200 -o jsonpath='{.items[*].metadata.name}'); do
-    c=$(k get pod "$p" -o jsonpath='{.spec.containers[0].name}')
-    k logs -f "$p" -c "$c" --since=1s > "$out/$p.log" 2> "$out/$p.log.err" &
+    follow_log "$p" "$(k get pod "$p" -o jsonpath='{.spec.containers[0].name}')" &
     followers+=($!)
 done
-stop_followers() { [ "${#followers[@]}" -eq 0 ] || kill "${followers[@]}" 2>/dev/null || true; }
+stop_followers() {
+    [ "${#followers[@]}" -gt 0 ] || return 0
+    touch "$out/.stop-followers"
+    for f in "${followers[@]}"; do pkill -P "$f" 2>/dev/null || true; kill "$f" 2>/dev/null || true; done
+    wait "${followers[@]}" 2>/dev/null || true
+    followers=()
+    rm -f "$out/.stop-followers"
+}
 trap 'stop_followers; k delete daemonset efa-counter-reader --ignore-not-found > /dev/null 2>&1 || true' EXIT
 k apply -f "$out/job.yaml" > /dev/null
 
@@ -140,8 +164,8 @@ pod=$(k get pod -l "job-name=$run" -o jsonpath='{.items[0].metadata.name}')
 
 # The followed logs, joined per role: e2e_check.py requires every completed
 # call's request id in each log it is given, and a call reaches one engine of
-# each role, not every engine. A follower that stopped early (its pod
-# restarted, or the stream dropped) is reported; the join then shows the gap.
+# each role, not every engine. A follower's errors (a dropped stream it
+# followed again) are printed; a gap it could not cover shows in the join.
 sleep 5
 stop_followers
 for p in $(k get pods -l app=ergo-b200 -o jsonpath='{.items[*].metadata.name}'); do
