@@ -37,6 +37,18 @@ esac
 NAMESPACE=${NAMESPACE:-$(kubectl config view --minify -o jsonpath='{..namespace}')}
 NAMESPACE=${NAMESPACE:-default}
 k() { kubectl -n "$NAMESPACE" "$@"; }
+# The same call, made again with growing waits when it fails, for the steps
+# after the harness is done: each one only reads or rewrites the same file, so
+# repeating it is safe, and a dropped connection to the API server there would
+# otherwise lose a run whose measurement already finished.
+kr() {
+    local try
+    for try in 1 2 3 4 5; do
+        k "$@" && return 0
+        sleep $((try * 15))
+    done
+    return 1
+}
 
 for v in INSTANCE_TYPE NVME_HOST_PATH MODEL_NAME; do
     [ -n "${!v:-}" ] || die "$v is not set"
@@ -160,7 +172,7 @@ until k logs "job/$run" > "$out/harness.log" 2>/dev/null && grep -q '^\[harness\
     sleep 30
 done
 grep '^\[harness\] DONE' "$out/harness.log" >&2
-pod=$(k get pod -l "job-name=$run" -o jsonpath='{.items[0].metadata.name}')
+pod=$(kr get pod -l "job-name=$run" -o jsonpath='{.items[0].metadata.name}')
 
 # The followed logs, joined per role: e2e_check.py requires every completed
 # call's request id in each log it is given, and a call reaches one engine of
@@ -168,7 +180,7 @@ pod=$(k get pod -l "job-name=$run" -o jsonpath='{.items[0].metadata.name}')
 # followed again) are printed; a gap it could not cover shows in the join.
 sleep 5
 stop_followers
-for p in $(k get pods -l app=ergo-b200 -o jsonpath='{.items[*].metadata.name}'); do
+for p in $(kr get pods -l app=ergo-b200 -o jsonpath='{.items[*].metadata.name}'); do
     if [ -s "$out/$p.log.err" ]; then
         echo "4.measure.sh: following $p's log:" >&2
         cat "$out/$p.log.err" >&2
@@ -177,23 +189,34 @@ done
 logs=()
 for role in $components; do
     : > "$out/$role.log"
-    for p in $(k get pods -l "app=ergo-b200,component=$role" -o jsonpath='{.items[*].metadata.name}'); do
+    for p in $(kr get pods -l "app=ergo-b200,component=$role" -o jsonpath='{.items[*].metadata.name}'); do
         cat "$out/$p.log" >> "$out/$role.log"
     done
-    k exec -i "$pod" -- sh -c "cat > /tmp/$role.log" < "$out/$role.log"
+    for try in 1 2 3 4 5; do
+        k exec -i "$pod" -- sh -c "cat > /tmp/$role.log" < "$out/$role.log" && break
+        [ "$try" -lt 5 ] || die "could not copy $role.log into $pod"
+        sleep $((try * 15))
+    done
     logs+=(--engine-log "/tmp/$role.log")
 done
 check=(python3 e2e_check.py --results /results "${logs[@]}" --collected /results/collected)
 [ "$layout" = pd ] && check+=(--transport)
-k exec "$pod" -- sh -c 'cd /harness && python3 collect.py --runs /results --output /results/collected' > "$out/collect.log" 2>&1 \
+kr exec "$pod" -- sh -c 'cd /harness && python3 collect.py --runs /results --output /results/collected' > "$out/collect.log" 2>&1 \
     || { tail -n 20 "$out/collect.log" >&2; die "collect.py failed"; }
+# A failed check also exits non-zero, so the check is made again only when
+# it printed no result at all, which is what a dropped connection leaves.
 rc=0
-k exec "$pod" -- sh -c "cd /harness && $(printf '%q ' "${check[@]}")" > "$out/check.jsonl" || rc=$?
+for try in 1 2 3 4 5; do
+    rc=0
+    k exec "$pod" -- sh -c "cd /harness && $(printf '%q ' "${check[@]}")" > "$out/check.jsonl" || rc=$?
+    grep -q '"result"' "$out/check.jsonl" && break
+    sleep $((try * 15))
+done
 
 # The results, file by file with a retry: a dropped exec stream would leave a
 # truncated copy, and gzip -t catches that. The waits grow so that a short
 # outage of the API server connection does not lose a file.
-for f in $(k exec "$pod" -- sh -c 'cd /results && find . -type f | sed "s#^\./##"'); do
+for f in $(kr exec "$pod" -- sh -c 'cd /results && find . -type f | sed "s#^\./##"'); do
     mkdir -p "$out/$(dirname "$f")"
     ok=
     for try in 1 2 3; do
@@ -204,7 +227,7 @@ for f in $(k exec "$pod" -- sh -c 'cd /results && find . -type f | sed "s#^\./##
     done
     [ -n "$ok" ] || { echo "4.measure.sh: could not copy $f" >&2; rc=1; }
 done
-k delete job "$run" --ignore-not-found > /dev/null
+kr delete job "$run" --ignore-not-found > /dev/null || true
 
 echo "4.measure.sh: results in $out" >&2
 grep '"check"' "$out/check.jsonl" >&2 || true
