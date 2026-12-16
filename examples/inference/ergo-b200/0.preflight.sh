@@ -61,15 +61,13 @@ else
     fail "permission: cannot create deployments in ${namespace}"
 fi
 
-nodes="$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.labels.node\.kubernetes\.io/instance-type}{"\n"}{end}')"
+# One call for every node: name, type, allocatable GPUs and EFA devices, Ready.
+nodes="$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.labels.node\.kubernetes\.io/instance-type}{"\t"}{.status.allocatable.nvidia\.com/gpu}{"\t"}{.status.allocatable.vpc\.amazonaws\.com/efa}{"\t"}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}')"
 matched=0
 qualified=0
-while read -r name type; do
+while IFS=$'\t' read -r name type gpu efa ready; do
     [[ "${type}" == "${INSTANCE_TYPE}" || "${type}" == "ml.${INSTANCE_TYPE}" ]] || continue
     matched=$((matched + 1))
-    gpu="$(kubectl get node "${name}" -o jsonpath='{.status.allocatable.nvidia\.com/gpu}')"
-    efa="$(kubectl get node "${name}" -o jsonpath='{.status.allocatable.vpc\.amazonaws\.com/efa}')"
-    ready="$(kubectl get node "${name}" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')"
     short=()
     [[ "${ready}" == True ]] || short+=("not Ready")
     (( ${gpu:-0} >= GPUS )) || short+=("${gpu:-0} nvidia.com/gpu, need ${GPUS} (NVIDIA device plugin running on the node?)")
