@@ -68,6 +68,18 @@ RUN cd $HOME \
 ENV PATH="/opt/amazon/openmpi/bin:/opt/amazon/efa/bin:/usr/local/cuda/bin:$PATH"
 ENV LD_LIBRARY_PATH="/opt/amazon/openmpi/lib:/opt/nccl/build/lib:/opt/amazon/efa/lib:/opt/amazon/ofi-nccl/lib/x86_64-linux-gnu:/usr/local/cuda/lib64:$LD_LIBRARY_PATH"
 
+# NCCL opens libnccl-net.so unless NCCL_NET_PLUGIN names another plugin. From EFA
+# installer 1.48.0, on a base that has /opt/nvidia/nvidia_entrypoint.sh, the installer
+# installs aws-ofi-nccl's NGC package, which ships only libnccl-net-ofi.so; NCCL then
+# uses its built-in sockets between nodes and says so only at NCCL_DEBUG=INFO
+# ("NET/Plugin: Could not find: libnccl-net.so", "Using network Socket"). NCCL turns
+# "ofi" into libnccl-net-ofi.so, which every aws-ofi-nccl package installs, so the
+# plugin keeps loading when the EFA installer version is raised.
+ENV NCCL_NET_PLUGIN=ofi
+# Fail the build unless the plugin opens by that name, the way NCCL opens it (through
+# LD_LIBRARY_PATH and ld.so.cache). This needs no GPU or EFA device.
+RUN python3 -c 'import ctypes, os, sys; name = os.environ.get("NCCL_NET_PLUGIN"); name == "ofi" or sys.exit("NCCL_NET_PLUGIN is %r, expected ofi" % name); ctypes.CDLL("libnccl-net-ofi.so", ctypes.RTLD_GLOBAL); print("NCCL_NET_PLUGIN=ofi, libnccl-net-ofi.so loads")'
+
 # OpenMPI configuration to use EFA and avoid conflicts
 ENV OMPI_MCA_pml=^ucx
 ENV OMPI_MCA_btl=tcp,self
