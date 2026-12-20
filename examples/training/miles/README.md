@@ -173,7 +173,7 @@ kubectl create secret generic hf-token --from-literal=HF_TOKEN=hf_xxx -n "${NAME
 
 ### 2. Build and Push the Container Image
 
-The image takes `radixark/miles` as its base and adds only the AWS EFA layer. The base is pinned by `sha256` digest in `miles.Dockerfile`. Either path below pushes to `${FULL_IMAGE}`, so the repository has to exist first:
+The image takes `radixark/miles` as its base and adds only the AWS EFA layer. The base is pinned by `sha256` digest in `miles.Dockerfile`. The EFA installer runs with `--disable-ngc`, so the image gets the same packages whether or not the build host has an EFA device, and the image sets `NCCL_NET_PLUGIN=ofi`; the build fails if NCCL could not open `libnccl-net-ofi.so` by that name. Either path below pushes to `${FULL_IMAGE}`, so the repository has to exist first:
 
 ```bash
 aws ecr create-repository --repository-name ${IMAGE} --region ${AWS_REGION} || true
@@ -392,9 +392,12 @@ Separately, if workers are killed mid-run rather than failing to connect, ensure
 ```bash
 kubectl exec <pod> -- fi_info -p efa
 kubectl exec <pod> -- env | grep NCCL
-# Ensure FI_PROVIDER=efa. For multi-node, the EFA nodes' security group must
-# allow all traffic to itself on both ingress and egress, since EFA SRD is not IP.
+# Ensure FI_PROVIDER=efa and NCCL_NET_PLUGIN=ofi. For multi-node, the EFA nodes'
+# security group must allow all traffic to itself on both ingress and egress,
+# since EFA SRD is not IP.
 ```
+
+With `NCCL_DEBUG=INFO`, `NET/Plugin: Could not find: libnccl-net.so` followed by `Using network Socket` means NCCL did not load aws-ofi-nccl and sends traffic between nodes over TCP sockets; check that `NCCL_NET_PLUGIN` is `ofi` in the pod.
 
 ### `[Errno 28] No space left on device` during the checkpoint save
 

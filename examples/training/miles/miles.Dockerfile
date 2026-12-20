@@ -89,28 +89,22 @@ RUN rm -rf /usr/local/cuda/compat /usr/local/cuda-*/compat
 
 #################################################
 ## AWS EFA installer (libfabric + aws-ofi-nccl plugin, no kmod in-container)
+# --disable-ngc: the base has /opt/nvidia/nvidia_entrypoint.sh, so from 1.48.0 the
+# installer treats it as an NGC container. 1.48.0 then picks its package set by the
+# build host: with an EFA device it does a full install of the regular packages; without
+# one it assumes an NGC base image is being baked, installs libfabric1-aws with dpkg
+# alone and skips rdma-core, although libfabric1-aws depends on ibverbs-providers >= 59
+# and libibverbs1 >= 36 and the step above removed libibverbs1. 1.49.0 and later install
+# aws-ofi-nccl's NGC package on every host, which has no libnccl-net.so. --disable-ngc
+# gives every host the full install of the regular packages, the one 1.48.0 does on an
+# EFA host. The flag exists from 1.48.0.
 RUN cd $HOME \
     && curl -O https://efa-installer.amazonaws.com/aws-efa-installer-${EFA_INSTALLER_VERSION}.tar.gz \
     && tar -xf $HOME/aws-efa-installer-${EFA_INSTALLER_VERSION}.tar.gz \
     && cd aws-efa-installer \
-    && ./efa_installer.sh -y -g -d --skip-kmod --skip-limit-conf --no-verify \
+    && ./efa_installer.sh -y -g -d --skip-kmod --skip-limit-conf --no-verify --disable-ngc \
     && rm -rf $HOME/aws-efa-installer $HOME/aws-efa-installer-*.tar.gz \
     && rm -rf /var/lib/apt/lists/*
-
-# --no-verify above is unavoidable: the installer verifies with `fi_info -p efa`, which needs an
-# EFA device that a build node does not have. That leaves the build unchecked unless something
-# replaces it, so assert on the artifacts instead; the provider check belongs at runtime.
-# The plugin is matched by glob because its name and directory have moved between installer
-# versions, and pinning one path would turn a rename into a misleading build failure.
-RUN set -eu; \
-    for f in /opt/amazon/efa/bin/fi_info /opt/amazon/efa/lib/libfabric.so; do \
-        [ -e "$f" ] || { echo "ERROR: EFA installer did not produce $f" >&2; exit 1; }; \
-    done; \
-    if ! find /opt/amazon -name 'libnccl-net*.so*' -print -quit | grep -q .; then \
-        echo "ERROR: no aws-ofi-nccl plugin (libnccl-net*.so) under /opt/amazon" >&2; \
-        exit 1; \
-    fi; \
-    /opt/amazon/efa/bin/fi_info --version
 
 # EFA / aws-ofi-nccl library paths. Placed AFTER the base-image layers so the EFA
 # libfabric resolves ahead of any base-image InfiniBand remnants. The host-driver
@@ -124,6 +118,26 @@ RUN set -eu; \
 # dirs in LD_LIBRARY_PATH are harmless.
 ENV LD_LIBRARY_PATH=/opt/amazon/efa/lib:/opt/amazon/aws-ofi-nccl/lib:/opt/amazon/ofi-nccl/lib:$LD_LIBRARY_PATH:/usr/lib64:/usr/lib/x86_64-linux-gnu
 ENV PATH=/opt/amazon/efa/bin:$PATH
+# NCCL opens libnccl-net.so unless NCCL_NET_PLUGIN names another plugin, and when that
+# file is missing it uses its built-in sockets between nodes, saying so only at
+# NCCL_DEBUG=INFO ("NET/Plugin: Could not find: libnccl-net.so", "Using network Socket").
+# NCCL turns "ofi" into libnccl-net-ofi.so, which aws-ofi-nccl installs in every package
+# (its src/Makefile.am), so this keeps the plugin loading if the installer's package
+# choice changes again.
+ENV NCCL_NET_PLUGIN=ofi
+
+# --no-verify above is unavoidable: the installer verifies with `fi_info -p efa`, which needs an
+# EFA device that a build node does not have. That leaves the build unchecked unless something
+# replaces it, so assert on the artifacts instead; the provider check belongs at runtime.
+# The plugin is opened the way NCCL opens it, by the file name NCCL_NET_PLUGIN=ofi resolves
+# to, through LD_LIBRARY_PATH and ld.so.cache; this needs no GPU or EFA device.
+RUN set -eu; \
+    for f in /opt/amazon/efa/bin/fi_info /opt/amazon/efa/lib/libfabric.so; do \
+        [ -e "$f" ] || { echo "ERROR: EFA installer did not produce $f" >&2; exit 1; }; \
+    done; \
+    python3 -c 'import ctypes, os, sys; name = os.environ.get("NCCL_NET_PLUGIN"); name == "ofi" or sys.exit("NCCL_NET_PLUGIN is %r, expected ofi" % name); ctypes.CDLL("libnccl-net-ofi.so", ctypes.RTLD_GLOBAL); print("NCCL_NET_PLUGIN=ofi, libnccl-net-ofi.so loads")'; \
+    /opt/amazon/efa/bin/fi_info --version
+
 # glibc-path insurance: ensure the host driver dir is in ld.so.cache too. The
 # toolkit re-runs ldconfig at container start, so the injected libcuda is picked
 # up for the standard glibc resolution path (belt-and-suspenders with the LD above).
