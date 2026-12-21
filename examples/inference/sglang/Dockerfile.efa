@@ -30,13 +30,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # The installer pulls its own dependencies (libevent for Open MPI and PMIx,
 # among others) with apt, so it needs the package lists the layer above
 # removed. --no-same-owner: the tarball's files belong to a uid that rootless
-# builders (BuildKit or Podman in a user namespace) cannot map.
+# builders (BuildKit or Podman in a user namespace) cannot map. --no-verify:
+# the installer's EFA ping test cannot pass inside a build, and on a builder
+# that has an EFA device it fails the build.
 RUN apt-get update \
   && cd /tmp \
   && curl -O https://s3-us-west-2.amazonaws.com/aws-efa-installer/aws-efa-installer-${EFA_VERSION}.tar.gz \
   && tar --no-same-owner -xf aws-efa-installer-${EFA_VERSION}.tar.gz \
   && cd aws-efa-installer \
-  && ./efa_installer.sh -y --skip-kmod -g \
+  && ./efa_installer.sh -y --skip-kmod -g --no-verify \
   && rm -rf /tmp/aws-efa-installer* \
   && apt-get clean && rm -rf /var/lib/apt/lists/*
 
