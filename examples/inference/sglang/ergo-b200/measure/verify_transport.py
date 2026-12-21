@@ -49,7 +49,9 @@ def serving_engines(namespace, selector):
 
 
 def running_readers(namespace, selector):
-    return [p for p in pods(namespace, selector) if p["status"].get("phase") == "Running"]
+    """Readers that will still be there at the end of the run: Running and not being deleted."""
+    return [p for p in pods(namespace, selector)
+            if p["status"].get("phase") == "Running" and not p["metadata"].get("deletionTimestamp")]
 
 
 def exec_json(namespace, pod, container, code):

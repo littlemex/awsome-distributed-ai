@@ -13,7 +13,8 @@
 # requests no GPU or EFA device; it only sleeps until verify_transport.py
 # execs a short Python reader into it.
 #
-# ../4.measure.sh renders and applies it for a pd layout, and deletes it after the run.
+# ../4.measure.sh renders and applies it for a pd layout, and deletes it after the run,
+# waiting until its pods are gone before it releases the run lock.
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -46,6 +47,9 @@ spec:
               ${NODE_NAME_EXPR}
       # TOLERATIONS: a YAML flow list, at least the nvidia.com/gpu taint.
       tolerations: ${TOLERATIONS}
+      # sleep ignores SIGTERM and holds nothing to flush, so a deleted reader
+      # stops within a second instead of the default 30.
+      terminationGracePeriodSeconds: 1
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534

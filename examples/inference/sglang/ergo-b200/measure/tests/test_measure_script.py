@@ -657,7 +657,8 @@ class PdCounterReaderTrapTests(MeasureScriptHarness):
 
     def test_the_trap_deletes_the_daemonset_and_the_lock_when_the_holder_is_still_this_run(self):
         result = self._run_pd_until_the_baseline_fails()
-        self.assertTrue(self.was_called("delete", "daemonset", "efa-counter-reader"))
+        # Foreground and waited for: the readers are gone before the lock is released.
+        self.assertTrue(self.was_called("delete", "daemonset", "efa-counter-reader", "--cascade=foreground", "--wait=true"))
         self.assertTrue(self.was_called("delete", "configmap", "ergo-harness-lock"))
         self.assertNotIn("the run lock is no longer this run's", result.stderr)
 

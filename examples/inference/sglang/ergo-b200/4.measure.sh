@@ -45,7 +45,9 @@ cleanup() {
         if ! owner=$(holder); then
             echo "4.measure.sh: could not read the run lock; when this run is gone, run kubectl -n $NAMESPACE delete configmap/ergo-harness-lock daemonset/efa-counter-reader --ignore-not-found" >&2
         elif [ "$owner" = "$lock_id" ]; then
-            [ "$reader_applied" = 0 ] || k delete daemonset efa-counter-reader --ignore-not-found > /dev/null 2>&1 || true
+            # Foreground: the readers are gone before the lock is released, so the next run never
+            # counts on a reader that is being deleted.
+            [ "$reader_applied" = 0 ] || k delete daemonset efa-counter-reader --ignore-not-found --cascade=foreground --wait=true --timeout=2m > /dev/null 2>&1 || true
             k delete configmap ergo-harness-lock > /dev/null 2>&1 \
                 || echo "4.measure.sh: could not release the run lock; run kubectl -n $NAMESPACE delete configmap ergo-harness-lock" >&2
         elif [ "$locked" = 1 ]; then

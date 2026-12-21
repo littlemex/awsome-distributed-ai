@@ -114,10 +114,11 @@ class BaselineRoleSetTests(unittest.TestCase):
 
 class EngineServingFilterTests(unittest.TestCase):
     """baseline treats as engines the pods of --selector for which
-    serving(pod_record(p)) holds; readers stay "phase Running" only. A
-    terminating or not-Ready engine pod (even if phase Running) must not
-    count as an engine at all -- but the same conditions on a *reader* pod
-    must not matter, only its phase."""
+    serving(pod_record(p)) holds; readers are the pods of --counter-selector
+    that are Running and not being deleted. A terminating or not-Ready
+    engine pod (even if phase Running) must not count as an engine at all;
+    a reader has no readiness probe, so only its phase and deletion
+    matter."""
 
     def _run_baseline(self, engine_pods, counter_pods, exec_responses):
         fake = FakeKubectl(pods_by_selector={SELECTOR: engine_pods, COUNTER_SELECTOR: counter_pods}, exec_responses=exec_responses)
@@ -175,11 +176,9 @@ class EngineServingFilterTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertTrue(written)
 
-    def test_a_terminating_and_not_ready_reader_is_still_accepted_since_only_its_phase_matters(self):
-        # "Readers stay 'phase Running'": unlike engines, a reader pod is
-        # not subject to the new serving() filter at all.
+    def test_a_not_ready_reader_is_accepted_since_it_has_no_readiness_probe(self):
         engine_pods = pods_list(pod("p1", "u1", "node-1"), pod("d1", "u2", "node-1"))
-        counter_pods = pods_list(pod("reader-node-1", "ur", "node-1", terminating=True, ready=False))
+        counter_pods = pods_list(pod("reader-node-1", "ur", "node-1", ready=False))
         exec_responses = {
             "p1": [engine_plan("prefill")],
             "d1": [engine_plan("decode")],
@@ -188,6 +187,19 @@ class EngineServingFilterTests(unittest.TestCase):
         status, written = self._run_baseline(engine_pods, counter_pods, exec_responses)
         self.assertEqual(status, 0)
         self.assertTrue(written)
+
+    def test_a_terminating_reader_is_not_used_since_it_is_gone_before_the_run_ends(self):
+        # A reader left by the previous run's cleanup is still phase Running
+        # until it stops; the check after the run could not read it again.
+        engine_pods = pods_list(pod("p1", "u1", "node-1"), pod("d1", "u2", "node-1"))
+        counter_pods = pods_list(pod("reader-node-1", "ur", "node-1", terminating=True))
+        exec_responses = {
+            "p1": [engine_plan("prefill")],
+            "d1": [engine_plan("decode")],
+        }
+        status, written = self._run_baseline(engine_pods, counter_pods, exec_responses)
+        self.assertEqual(status, 1)
+        self.assertFalse(written)
 
 
 class BaselineCounterReaderTests(unittest.TestCase):
