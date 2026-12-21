@@ -215,10 +215,6 @@ spec:
           value: INFO
         - name: NCCL_DEBUG
           value: INFO
-        # The EFA installer names the aws-ofi-nccl plugin libnccl-net-ofi.so;
-        # NCCL loads libnccl-net.so unless told otherwise (README, Notes).
-        - name: NCCL_NET_PLUGIN
-          value: ofi
         - name: NCCL_SOCKET_IFNAME
           value: ^lo
         # Everything SGLang-specific: defaults, validation and derivations for
