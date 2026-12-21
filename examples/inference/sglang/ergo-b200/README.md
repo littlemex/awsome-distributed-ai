@@ -10,22 +10,15 @@ Amazon Ergo (1.1T MoE, MXFP4) served on one or more `p6-b200.48xlarge` nodes beh
 - **Aggregated (`LAYOUT=agg`)**: `AGG_REPLICAS` identical engines, each serving whole requests with chunked prefill. The router's `cache_aware` policy sends a request to the engine holding its longest cached prefix unless the engines' loads diverge, when it balances load instead.
 - **Prefill/decode disaggregated (`LAYOUT=pd`)**: `PREFILL_REPLICAS` prefill engines and `DECODE_REPLICAS` decode engines. The router picks the prefill engine with the same `cache_aware` policy and the decode engine by `power_of_two` (the less loaded of two picked at random). The KV cache moves from prefill to decode over NIXL with the LIBFABRIC backend through EFA.
 
-The engines are SGLang and the router is sgl-router. One template, [`engine.yaml`](engine.yaml), serves every role, and [`router-agg.yaml`](router-agg.yaml) or [`router-pd.yaml`](router-pd.yaml) is the router of the layout. The same files run 2 aggregated engines on 2 nodes or 2 prefill and 2 decode engines of 4 GPUs each on the same 2 nodes; nothing in the templates names a node count.
+The engines are SGLang and the router is sgl-router. One template, [`engine.yaml`](engine.yaml), serves every role, and one, [`router.yaml`](router.yaml), the router of either layout. The same files run 2 aggregated engines on 2 nodes or 2 prefill and 2 decode engines of 4 GPUs each on the same 2 nodes; nothing in the templates names a node count.
 
 ## How this relates to the other Ergo and PD examples
 
 | Example | What it covers |
 |---|---|
-| [`use-cases/disaggregated-inference-prefill-decode`](../../../use-cases/disaggregated-inference-prefill-decode) | A lab that compares one fixed unified layout with one fixed prefill/decode layout of SGLang, for when to split prefill from decode. Its measurement harness is the base of [`measure/`](measure) here |
+| [`use-cases/disaggregated-inference-prefill-decode`](../../../use-cases/disaggregated-inference-prefill-decode) | A lab that compares one fixed unified layout with one fixed prefill/decode layout of SGLang, for when to split prefill from decode. |
 | [`sglang/dsv41flash-pd-autodiscovery`](../dsv41flash-pd-autodiscovery) | DeepSeek-V4.1-Flash on B200 as prefill/decode with one engine per pod, prefill and decode scaled independently, and sgl-router discovering the engines; one set of manifests for each KV transport, NIXL over EFA or over NVLink |
 | This example | One model, Amazon Ergo, on `p6-b200.48xlarge`, any number of engines per role on one or more nodes, agg and PD from one engine template |
-
-This example is a directory of its own, not an extension of the use case, for these reasons:
-
-1. **A router in front of any layout.** The use case pairs two fixed layouts (two unified replicas behind a round-robin Service, and one prefill and one decode worker). Here one router discovers the engines by label, so one template serves agg and PD at any replica count across nodes, and a layout change is one `./3.deploy.sh apply`.
-2. **One model and one instance type.** The scripts serve Amazon Ergo on `p6-b200.48xlarge`, which fixes the model-specific pieces (the image pins, the MoE backend, the KV cache sizing) to one tested combination instead of a parameter of the lab.
-3. **Measurement inside the cluster, from NVIDIA AIPerf.** The use case drives the load from outside the cluster with its own open-loop client. Here NVIDIA AIPerf 0.15.0 runs as a Job inside the cluster, with a prompt of its own for every call; every call it makes is counted with its failure kind, a snapshot of the engine and router pods before and after the run catches a pod that changed during it, and for PD the EFA RDMA byte counters of the prefill engines' nodes show that the KV cache crossed EFA. [`measure/README.md`](measure/README.md) says how a run is decided.
-4. **Per-role KV cache sizing after CUDA-graph capture.** Each engine sizes its KV pool from the memory left after it has captured its CUDA graphs (see [Memory](#memory)), which a decode engine of Ergo needs to start at all at a fraction that leaves room for the other roles.
 
 `sglang/dsv41flash-pd-autodiscovery` shares the engine, the instance type and the router discovery, and its manifests scale prefill and decode independently. It is not extended either, because what this example adds sits outside its manifests: an agg layout from the same template, a choice of `TP_SIZE`, an `apply` that checks the layout fits on the given nodes before it replaces anything and fails with the scheduler's reason, the KV cache sizing per role, and the measurement with its EFA check. Adding these to it would give that directory the scripts of this one.
 
@@ -62,14 +55,13 @@ Not covered:
 |---|---|
 | [`0.preflight.sh`](0.preflight.sh) | Checks that the cluster has Ready nodes with the GPUs and EFA devices, and that the client has the tools |
 | [`1.build-image.sh`](1.build-image.sh) | Builds the engine image and pushes it to ECR; prints the image by digest |
-| [`2.stage-model.sh`](2.stage-model.sh), [`model/`](model) | Copies the checkpoint from S3 to each node's instance-store NVMe once, with a DaemonSet |
+| [`2.stage-model.sh`](2.stage-model.sh), [`model/`](model) | Downloads one pinned revision of the checkpoint from Hugging Face to each node's instance-store NVMe once, with a DaemonSet |
 | [`3.deploy.sh`](3.deploy.sh) | Renders and applies the layout in the environment: `render` or `apply` |
 | [`4.measure.sh`](4.measure.sh), [`measure/`](measure) | Sends load through the router from an NVIDIA AIPerf Job in the cluster, checks the layout before and after and, for PD, the EFA transport, and reports a verdict: `smoke` or `full` |
 | [`tempo.yaml`](tempo.yaml) | Grafana Tempo, deployed only with `TRACE=on` to collect the engines' spans (see [Tracing](#tracing)) |
 | [`5.cleanup.sh`](5.cleanup.sh) | Removes everything steps 2 to 4 created; the staged weights stay on the nodes |
 | [`engine.yaml`](engine.yaml) | One engine role (`agg`, `prefill` or `decode`): a Service whose labels the router matches, and a Deployment of identical engines. Its entrypoint script builds the `sglang serve` command line |
-| [`router-agg.yaml`](router-agg.yaml), [`router-pd.yaml`](router-pd.yaml) | sgl-router with namespace-scoped, read-only discovery RBAC, selecting the agg or the prefill and decode engines |
-| [`docs/DESIGN.md`](docs/DESIGN.md) | Why the example is built this way |
+| [`router.yaml`](router.yaml) | sgl-router with namespace-scoped, read-only discovery RBAC; `3.deploy.sh` fills in the selectors of the agg or the prefill and decode engines |
 
 ## Prerequisites
 
@@ -81,34 +73,29 @@ The cluster has to provide the pieces in the table. A cluster created from [`arc
 | Ready `p6-b200.48xlarge` nodes, as many as the layout needs, in one Availability Zone, in a security group that allows all traffic between its members | EFA traffic stays within one AZ and needs the [EFA security group rules](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa-start.html#efa-start-security) | Yes | Add a node group with one EFA interface per network card ([EFA on EKS](https://docs.aws.amazon.com/eks/latest/userguide/node-efa.html)) |
 | Each node advertises `nvidia.com/gpu: 8` and `vpc.amazonaws.com/efa: 8` | The engines request both | Yes | Install the [NVIDIA device plugin](https://github.com/NVIDIA/k8s-device-plugin) or the GPU Operator, and the [EFA device plugin](https://github.com/aws/eks-charts/tree/master/stable/aws-efa-k8s-device-plugin) |
 | Each node's instance-store NVMe mounted at `NVME_HOST_PATH` | The weights (about 630 GB) are copied there once per node and read from there at every engine start; the root volume cannot hold them | Yes, assembled as RAID0 at `/mnt/k8s-disks/0` | `localStorage: strategy: RAID0` in the nodeadm `NodeConfig`, or `instanceStorePolicy: RAID0` on a Karpenter `EC2NodeClass` (both mount at `/mnt/k8s-disks/0`); `/opt/dlami/nvme` on SageMaker HyperPod EKS |
-| The Amazon Ergo checkpoint under an S3 prefix, `WEIGHTS_S3_PREFIX/MODEL_NAME` | The weight stager copies it from there | Not provided | Upload the checkpoint once, for example with `aws s3 sync` |
-| The EKS Pod Identity Agent add-on, and an IAM role that can read that prefix | The weight stager reads S3 with Pod Identity credentials; step 2 associates the role with the stager's ServiceAccount | The add-on, yes; the role is yours | `aws eks create-addon --cluster-name "$CLUSTER_NAME" --addon-name eks-pod-identity-agent` |
-| Egress from the pods to `nvcr.io` and Docker Hub | The harness Job of step 4 runs NVIDIA's AIPerf image from `nvcr.io`, and on a PD layout the EFA counter readers run the `python` image from Docker Hub, both by digest | Yes, through the NAT gateway | Allow both, or mirror the two images |
+| Egress from the pods to `huggingface.co` and the hosts it serves files from, to PyPI (`pypi.org`, `files.pythonhosted.org`), to `nvcr.io` and to Docker Hub | The weight stager of step 2 downloads the public [`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo) repository at a pinned revision, with `huggingface_hub` installed from PyPI against the hashes in [`model/requirements.txt`](model/requirements.txt); the harness Job of step 4 runs NVIDIA's AIPerf image from `nvcr.io`; the stager, and on a PD layout the EFA counter readers, run the `python` image from Docker Hub; every image by digest | Yes, through the NAT gateway | Allow them, or mirror the images and the packages |
 | The namespace admits `hostPath` volumes, and for `./4.measure.sh` on a PD layout also `hostNetwork` | The engines, the router, the stager and the harness read the weights from `NVME_HOST_PATH`; the EFA counter readers run on the host network, the only network namespace in which a pod sees the devices' `hw_counters`. Both are outside the Pod Security Standards `baseline` level | Yes, unless the namespace carries a `pod-security.kubernetes.io/enforce` label | Label the namespace `pod-security.kubernetes.io/enforce=privileged`, or exempt it from your admission policy |
 
 On the client, the machine you run the commands below from: `kubectl` for the cluster, the AWS CLI, `envsubst` (GNU gettext), Python 3 and `tar` for step 4, and Docker for step 1. The commands below run from this directory.
 
-The steps need these Kubernetes permissions, where apply means get, create and patch, and delete by label means list and delete. Everything except reading nodes is inside `NAMESPACE`: the built-in `admin` ClusterRole bound in the namespace covers steps 3 to 5, and reading nodes, which is cluster-scoped, is needed by step 0 and is optional in steps 3 and 4. Without it, step 0 reports that one check as FAIL and the other checks still run. Step 3 creates a Role for the router (get, list and watch on pods, Services and EndpointSlices), and Kubernetes lets a user create a Role only with permissions the user holds or with escalate on Roles, and bind it only with those permissions or with bind on that Role.
+The steps need these Kubernetes permissions, where apply means get, create and patch, and delete by label means list and delete. Everything except reading nodes is inside `NAMESPACE`: the built-in `admin` ClusterRole bound in the namespace covers steps 3 to 5, and reading nodes, which is cluster-scoped, is needed by step 0 and is optional in step 3. Without it, step 0 reports that one check as FAIL and the other checks still run. Step 3 creates a Role for the router (get, list and watch on pods, Services and EndpointSlices), and Kubernetes lets a user create a Role only with permissions the user holds or with escalate on Roles, and bind it only with those permissions or with bind on that Role.
 
 | Step | Permissions |
 |---|---|
 | 0 | get on ServiceAccounts (the namespace's `default`, to see that the namespace exists); list on nodes; create, get, list and delete on pods, get on `pods/log` and list on events, for the `NVME_HOST_PATH` check; the check on creating Deployments asks the API server and needs no permission of its own |
-| 2 | get and create on ServiceAccounts; apply on DaemonSets, and list and watch on them for `rollout status`. The Pod Identity association before it is an AWS call (`eks:CreatePodIdentityAssociation`) |
+| 2 | apply on ConfigMaps and DaemonSets, and list and watch on DaemonSets for `rollout status` |
 | 3 | apply on Deployments, Services, ServiceAccounts, Roles and RoleBindings, and with `TRACE=on` on ConfigMaps and NetworkPolicies; delete by label on Deployments and Services, and on ConfigMaps and NetworkPolicies to remove Tempo; list on pods; list and watch on Deployments for `rollout status`. list on nodes is optional: without it the capacity check before apply is skipped |
-| 4 | get, list and watch on Deployments; get and list on pods; create, get and delete on ConfigMaps; apply, get, list and delete on Jobs; apply, delete, list and watch on DaemonSets; get on `pods/log`; get on `pods/proxy`, which reads each engine's count of finished requests from its `/metrics`; create on `pods/exec`, which copies the results out and, for PD, reads the engines' launch plans and the EFA counters. get on nodes is optional: without it the snapshots carry no region |
+| 4 | get, list and watch on Deployments; get and list on pods; create, get and delete on ConfigMaps; apply, get, list and delete on Jobs; apply, delete, list and watch on DaemonSets; get on `pods/log`; get on `pods/proxy`, which reads each engine's count of finished requests from its `/metrics`; create on `pods/exec`, which copies the results out and, for PD, reads the engines' launch plans and the EFA counters. |
 | 5 | delete by label on Deployments, Services, ServiceAccounts, Roles, RoleBindings, ConfigMaps, NetworkPolicies, Jobs, DaemonSets and pods (the preflight check pods); delete on ConfigMaps; list and watch on pods |
 
 ## Steps
 
-Set the values every step shares; `WEIGHTS_S3_PREFIX` is the prefix that holds the `Ergo/` checkpoint directory, and `STAGER_ROLE_ARN` the IAM role that can read it. `TOLERATIONS` and `NODE_NAMES` are optional: if the GPU nodes carry taints other than `nvidia.com/gpu`, export `TOLERATIONS`, a YAML flow list that replaces the default; if other workloads can use the same nodes, export `NODE_NAMES`, comma-separated values of the nodes' `kubernetes.io/hostname` label that this layout may use. Without `NODE_NAMES` the spread constraint counts nodes another workload has filled, and engines that would have to double up on a free node stay Pending.
+Set the values every step shares. `TOLERATIONS` and `NODE_NAMES` are optional: if the GPU nodes carry taints other than `nvidia.com/gpu`, export `TOLERATIONS`, a YAML flow list that replaces the default; if other workloads can use the same nodes, export `NODE_NAMES`, comma-separated values of the nodes' `kubernetes.io/hostname` label that this layout may use. Without `NODE_NAMES` the spread constraint counts nodes another workload has filled, and engines that would have to double up on a free node stay Pending.
 
 ```bash
 export AWS_REGION=us-east-1
-export CLUSTER_NAME=my-cluster
 export NAMESPACE="${NAMESPACE:-ergo}"
 export ROUTER_IMAGE=lmsysorg/sgl-router@sha256:461d547638d07c7f6097d4809823239bc932a58b3af869fb3e2a4f548dee969f
-export WEIGHTS_S3_PREFIX="s3://ergo-weights-$(aws sts get-caller-identity --query Account --output text)/Amazon-FMR"
-export STAGER_ROLE_ARN="arn:aws:iam::$(aws sts get-caller-identity --query Account --output text):role/ergo-model-stager"
 export INSTANCE_TYPE=p6-b200.48xlarge
 export NVME_HOST_PATH=/mnt/k8s-disks/0
 export MODEL_NAME=Ergo
@@ -138,15 +125,14 @@ export ENGINE_IMAGE="$(./1.build-image.sh | tail -n 1)"
 echo "$ENGINE_IMAGE"
 ```
 
-**2. Stage the weights** on every node an engine can land on, and wait until each stager pod is Ready, which it becomes only after its copy has been checked against the S3 object count. The repository's shared stager, [`../download-model-daemonset.yaml`](../download-model-daemonset.yaml), downloads a Hugging Face repository into the Hugging Face cache layout; Ergo's weights are read from S3 and staged as a plain directory, so this example has its own stager. The first command lets the stager's ServiceAccount use the role; skip it if the association exists:
+**2. Stage the weights** on every node an engine can land on, and wait until each stager pod is Ready. The stager downloads revision `MODEL_REVISION` of `MODEL_REPO` (by default `6c3135eb42c8ef2ae46eb693e1a503f57432ff26` of `Amazon-FMR/Ergo`, about 630 GB in 80 files) into `NVME_HOST_PATH/models/MODEL_NAME`, checks every file's size against the repository's listing, and only then writes the marker `.staged` with `<repo>@<revision>`, which makes the pod Ready and lets the engines start. A node whose marker names the same revision is skipped; one whose marker names another is emptied and downloaded again. The repository's shared stager, [`../download-model-daemonset.yaml`](../download-model-daemonset.yaml), stages into the Hugging Face cache layout for engines that load by repository id; this example's engines, router and harness read a plain directory, so it has a stager of its own:
 
 ```bash
-aws eks create-pod-identity-association --cluster-name "$CLUSTER_NAME" --namespace "$NAMESPACE" --service-account model-stager --role-arn "$STAGER_ROLE_ARN"
-./2.stage-model.sh "${WEIGHTS_S3_PREFIX}/${MODEL_NAME}" "$MODEL_NAME" "$INSTANCE_TYPE"
+./2.stage-model.sh "$MODEL_NAME" "$INSTANCE_TYPE"
 kubectl -n "$NAMESPACE" rollout status daemonset/model-stager-ergo --timeout=90m
 ```
 
-A stager that cannot start waits rather than fails: with `NVME_HOST_PATH` missing its pod stays in `ContainerCreating`, and without a Pod Identity association in this namespace it restarts. If `kubectl -n "$NAMESPACE" get pods -l app=model-stager` shows either after a minute or two, look at the pod's events and log.
+A stager that cannot start waits rather than fails: with `NVME_HOST_PATH` missing its pod stays in `ContainerCreating`, and without egress to Hugging Face or PyPI it restarts. If `kubectl -n "$NAMESPACE" get pods -l app=model-stager` shows either after a minute or two, look at the pod's events and log.
 
 **3. Deploy a layout.** One prefill and one decode engine, one per node:
 
@@ -197,7 +183,7 @@ Calls that the router ended after its idle timeout, as a queue does at an offere
 ./5.cleanup.sh
 ```
 
-What stays: the staged weights on each node's NVMe under `NVME_HOST_PATH/models` (a later `./2.stage-model.sh` skips the copy), the stager's ServiceAccount and its Pod Identity association, the namespace, the image in ECR and the local `results/`.
+What stays: the staged weights on each node's NVMe under `NVME_HOST_PATH/models` (a later `./2.stage-model.sh` of the same revision skips the download), the namespace, the image in ECR and the local `results/`.
 
 ## Settings
 
@@ -208,7 +194,7 @@ What stays: the staged weights on each node's NVMe under `NVME_HOST_PATH/models`
 | `NVME_HOST_PATH` | (required; `2.stage-model.sh` defaults to `/mnt/k8s-disks/0`) | Node path of the instance-store NVMe |
 | `MODEL_NAME`, `SERVED_MODEL_NAME` | (required) | Checkpoint directory name under `NVME_HOST_PATH/models`, and the model name the API serves |
 | `AWS_REGION`, `IMAGE_TAG` | (required), `ergo-nixl1.6.0` | `1.build-image.sh` only: ECR Region and the tag it pushes |
-| `STAGER_SERVICE_ACCOUNT`, `MODEL_S3_REGION` | `model-stager`, `AWS_REGION` | `2.stage-model.sh` only: the stager's ServiceAccount, and the bucket's Region |
+| `MODEL_REPO`, `MODEL_REVISION` | `Amazon-FMR/Ergo`, `6c3135eb42c8ef2ae46eb693e1a503f57432ff26` | `2.stage-model.sh` only: the Hugging Face repository and the commit of it to stage; a branch or tag name is refused, because it can move |
 | `LAYOUT` | (required) | `agg` or `pd` |
 | `AGG_REPLICAS` / `PREFILL_REPLICAS`, `DECODE_REPLICAS` | (required) | Engines per role |
 | `TP_SIZE` | (required) | GPUs per engine, `4` or `8`; `ep-size` follows it. `8` is one engine per node, `4` is two. Ergo does not fit on fewer GPUs |
