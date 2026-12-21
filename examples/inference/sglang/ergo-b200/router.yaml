@@ -1,14 +1,15 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 #
-# sgl-router v0.1.0 in front of the prefill and decode engines of engine.yaml.
+# sgl-router v0.1.0 in front of the engines of engine.yaml, for either layout.
 # The router finds the engines through Kubernetes service discovery: it
 # watches EndpointSlices in its namespace and adds every ready endpoint whose
-# slice labels (copied from the engine Services) match --prefill-selector or
-# --decode-selector; setting both is what puts the router in PD mode, not a
-# separate flag. The prefill bootstrap port is read from each prefill
-# engine's /server_info. Its sibling, router-agg.yaml, differs only in these
-# selectors and --decode-policy.
+# slice labels (copied from the engine Services) match its selectors. The
+# selectors are the only arguments that differ by layout, and 3.deploy.sh
+# writes them in place of ${TPL_ROUTER_LAYOUT_ARGS}: --selector for agg, or
+# --prefill-selector and --decode-selector for pd, which is what puts the
+# router in PD mode (there is no separate flag), and the routing policies. In PD mode the prefill bootstrap port is read from each
+# prefill engine's /server_info.
 #
 # The router runs on a GPU node next to the engines for one reason: it reads
 # the tokenizer from the same staged model directory, so a private checkpoint
@@ -174,18 +175,7 @@ spec:
         - --service-discovery
         - --service-discovery-namespace
         - $(POD_NAMESPACE)
-        - --prefill-selector
-        - app=ergo-b200
-        - component=prefill
-        - --decode-selector
-        - app=ergo-b200
-        - component=decode
-        # Prefill: the worker holding the longest cached prefix. Decode: the
-        # less loaded of two samples.
-        - --policy
-        - cache_aware
-        - --decode-policy
-        - power_of_two
+        ${TPL_ROUTER_LAYOUT_ARGS}
         ports:
         - containerPort: 30080
           name: http

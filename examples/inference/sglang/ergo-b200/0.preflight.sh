@@ -85,14 +85,14 @@ nodes=""
 if [[ "$(kubectl auth can-i list nodes 2>/dev/null)" == no ]]; then
     listed=0
     fail "node: you may not list nodes, which is cluster-scoped (a cluster administrator can grant list on nodes)"
-elif ! nodes="$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.labels.node\.kubernetes\.io/instance-type}{"\t"}{.status.allocatable.nvidia\.com/gpu}{"\t"}{.status.allocatable.vpc\.amazonaws\.com/efa}{"\t"}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}')"; then
+elif ! nodes="$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.metadata.labels.node\.kubernetes\.io/instance-type}{"|"}{.status.allocatable.nvidia\.com/gpu}{"|"}{.status.allocatable.vpc\.amazonaws\.com/efa}{"|"}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}')"; then
     listed=0
     fail "node: kubectl get nodes failed (its error is above)"
 fi
 matched=0
 qualified=0
 candidates=()
-while IFS=$'\t' read -r name type gpu efa ready; do
+while IFS='|' read -r name type gpu efa ready; do
     [[ "${type}" == "${INSTANCE_TYPE}" || "${type}" == "ml.${INSTANCE_TYPE}" ]] || continue
     matched=$((matched + 1))
     short=()

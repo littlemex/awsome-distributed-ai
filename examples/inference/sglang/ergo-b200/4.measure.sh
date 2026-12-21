@@ -101,7 +101,7 @@ ROUTER_WAIT_S=${MEASURE_ROUTER_WAIT_S:-600}
 positive_int MEASURE_ROUTER_WAIT_S "$ROUTER_WAIT_S"
 TRACE_WAIT_S=${MEASURE_TRACE_WAIT_S:-180}
 positive_int MEASURE_TRACE_WAIT_S "$TRACE_WAIT_S"
-AIPERF_VERSION=$(sed -n 's#^ *image: nvcr.io/nvidia/ai-dynamo/aiperf:\([^@]*\)@sha256:.*#\1#p' "$M/aiperf-job.yaml")
+AIPERF_VERSION=$(sed -n 's#^ *image: .*/aiperf:\([^@]*\)@sha256:.*#\1#p' "$M/aiperf-job.yaml")
 [ -n "$AIPERF_VERSION" ] || die "no AIPerf image with a tag and a digest in $M/aiperf-job.yaml"
 
 # One run per namespace: creating the lock is atomic, and a second run is refused until the first

@@ -4,7 +4,7 @@
 #
 # Render or apply one Ergo serving layout on one or more p6-b200 nodes: the
 # SGLang engines of engine.yaml (once per role) and the sgl-router of
-# router-<LAYOUT>.yaml. With TRACE=on it adds Grafana Tempo (tempo.yaml) and
+# router.yaml. With TRACE=on it adds Grafana Tempo (tempo.yaml) and
 # has every engine export its OpenTelemetry spans there.
 #
 # Usage:
@@ -38,7 +38,7 @@ where() {
     echo "3.deploy.sh: $1 in context $(kubectl config current-context), namespace $NAMESPACE" >&2
 }
 
-for v in ENGINE_IMAGE ROUTER_IMAGE NVME_HOST_PATH INSTANCE_TYPE MODEL_NAME SERVED_MODEL_NAME LAYOUT TP_SIZE; do
+for v in ENGINE_IMAGE ROUTER_IMAGE NVME_HOST_PATH INSTANCE_TYPE MODEL_NAME SERVED_MODEL_NAME LAYOUT TP_SIZE KV_CACHE_DTYPE; do
     [ -n "${!v:-}" ] || die "$v is not set"
 done
 
@@ -93,22 +93,29 @@ case "$LAYOUT" in
     agg)
         is_count "${AGG_REPLICAS:-}" || die "AGG_REPLICAS must be a positive integer"
         roles="agg:$AGG_REPLICAS"
+        # The policy picks the worker holding the longest cached prefix.
+        router_args="--selector app=ergo-b200 component=agg --policy cache_aware"
         ;;
     pd)
         is_count "${PREFILL_REPLICAS:-}" && is_count "${DECODE_REPLICAS:-}" \
             || die "PREFILL_REPLICAS and DECODE_REPLICAS must be positive integers"
         roles="prefill:$PREFILL_REPLICAS decode:$DECODE_REPLICAS"
+        # Prefill: the worker holding the longest cached prefix. Decode: the
+        # less loaded of two samples.
+        router_args="--prefill-selector app=ergo-b200 component=prefill --decode-selector app=ergo-b200 component=decode --policy cache_aware --decode-policy power_of_two"
         ;;
     *) die "LAYOUT must be agg or pd" ;;
 esac
 engine_file=engine.yaml
-router_file=router-$LAYOUT.yaml
+router_file=router.yaml
 
 # The manifests' placeholders are ${TPL_<name>}; only those are substituted.
 # These are the values 3.deploy.sh itself owns and has checked above.
 NAMES="ENGINE_IMAGE ROUTER_IMAGE NVME_HOST_PATH INSTANCE_TYPE MODEL_NAME SERVED_MODEL_NAME
 TP_SIZE CPU_PER_ENGINE MEMORY_PER_ENGINE TOLERATIONS ROUTER_TOLERATIONS NODE_NAME_EXPR TRACE_ENDPOINT"
 PER_ROLE="ROLE REPLICAS"
+# Written by render() below as one list item per argument, not by envsubst.
+OWN_LINES="ROUTER_LAYOUT_ARGS"
 VARS=""
 for n in $PER_ROLE; do VARS="$VARS \${TPL_$n}"; done
 for n in $NAMES; do
@@ -121,14 +128,14 @@ done
 # the same name through, unset as empty, and only checks that the value
 # cannot break the YAML.
 for n in $(cat "$SCRIPT_DIR/$engine_file" "$SCRIPT_DIR/$router_file" | grep -o '\${TPL_[A-Z0-9_]*}' | sed 's/^\${TPL_//; s/}$//' | sort -u); do
-    [[ " $PER_ROLE ${NAMES//$'\n'/ } " == *" $n "* ]] && continue
+    [[ " $PER_ROLE $OWN_LINES ${NAMES//$'\n'/ } " == *" $n "* ]] && continue
     is_word_or_empty "${!n:-}" || die "$n has characters outside [A-Za-z0-9._:/@-]"
     export "TPL_$n=${!n:-}"
     VARS="$VARS \${TPL_$n}"
 done
 
 # envsubst over one template. VARS names every placeholder of the two
-# templates, so none is left unfilled.
+# templates but ROUTER_LAYOUT_ARGS, which render() writes.
 subst() { envsubst "$VARS" < "$SCRIPT_DIR/$1"; }
 
 render() {
@@ -137,7 +144,14 @@ render() {
         role=${pair%%:*}
         TPL_ROLE=$role TPL_REPLICAS=${pair#*:} subst "$engine_file"
     done
-    subst "$router_file"
+    subst "$router_file" | awk -v args="$router_args" '
+        /^ *\$\{TPL_ROUTER_LAYOUT_ARGS\}$/ {
+            indent = substr($0, 1, index($0, "$") - 1)
+            n = split(args, a, " ")
+            for (i = 1; i <= n; i++) print indent "- " a[i]
+            next
+        }
+        { print }'
     [ "$TRACE" = off ] || subst tempo.yaml
 }
 
@@ -180,8 +194,13 @@ node_capacity_ok() {
 }
 
 # The real gate, up to SCHEDULE_TIMEOUT after apply: every engine and router
-# pod reaches PodScheduled=True. node_capacity_ok above is only a sanity
-# floor, not this promise. Also fails early if a new pod's container has
+# pod reaches PodScheduled=True, and every Deployment has placed at least one
+# pod from its new template. node_capacity_ok above is only a sanity floor,
+# not this promise. A Deployment of two or more replicas whose template
+# changed creates its next new pod only once the previous one is Ready
+# (maxSurge 0), minutes later; each of those takes the GPUs an old pod of the
+# same size just released, so the gate does not wait for them and leaves
+# them to `kubectl rollout status`, bounded by progressDeadlineSeconds. Also fails early if a new pod's container has
 # already terminated (an invalid engine tunable shows up as its termination
 # message, via FallbackToLogsOnError). On failure, prints the pod and its
 # PodScheduled message or termination message verbatim, and how to recover
@@ -208,17 +227,21 @@ wait_for_schedule() {
         # A Deployment whose pod template changed in place keeps its old pods
         # until its controller replaces them, and counting those would pass
         # the gate before a new pod exists: every Deployment of the layout
-        # must report that it has seen its latest spec and created all its
-        # replicas from that template.
-        stale=$(k get deployment -l 'app in (ergo-b200, ergo-b200-router)' \
-            -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.generation}{" "}{.status.observedGeneration}{" "}{.spec.replicas}{" "}{.status.updatedReplicas}{"\n"}{end}' |
-            awk '$3 + 0 < $2 || $5 + 0 < $4 {print $1}')
+        # must report that it has seen its latest spec and created a replica
+        # from that template. `rolling` names those that have more to create.
+        deployments=$(k get deployment -l 'app in (ergo-b200, ergo-b200-router)' \
+            -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.generation}{" "}{.status.observedGeneration}{" "}{.spec.replicas}{" "}{.status.updatedReplicas}{"\n"}{end}')
+        stale=$(awk '$3 + 0 < $2 || ($4 > 0 && $5 + 0 < 1) {print $1}' <<<"$deployments")
+        rolling=$(awk '$5 + 0 < $4 {print $1}' <<<"$deployments")
         # Pods that exist, are not shutting down, and are placed: the gate
         # also waits for the Deployment controllers to create them.
         placed=$(k get pods -l 'app in (ergo-b200, ergo-b200-router)' \
             -o jsonpath='{range .items[*]}{.metadata.deletionTimestamp}{"\t"}{range .status.conditions[?(@.type=="PodScheduled")]}{.status}{end}{"\n"}{end}' |
             awk -F '\t' '$1 == "" && $2 == "True" {n++} END {print n + 0}')
-        [ -n "$stale" ] || [ -n "$unscheduled" ] || [ "$placed" -lt "$want" ] || return 0
+        if [ -z "$stale" ] && [ -z "$unscheduled" ] && [ "$placed" -ge "$want" ]; then
+            [ -z "$rolling" ] || echo "3.deploy.sh: placed; still replacing one pod at a time: $(echo $rolling); wait with kubectl rollout status" >&2
+            return 0
+        fi
         [ "$(date +%s)" -lt "$deadline" ] || break
         sleep 5
     done
@@ -228,7 +251,7 @@ wait_for_schedule() {
     else
         echo "3.deploy.sh: not every new pod was placed within ${SCHEDULE_TIMEOUT}s ($placed of $want placed):" >&2
         [ -z "$unscheduled" ] || echo "$unscheduled" >&2
-        [ -z "$stale" ] || echo "3.deploy.sh: Deployments still replacing their pods: $(echo $stale)" >&2
+        [ -z "$stale" ] || echo "3.deploy.sh: Deployments with no pod from their new template yet: $(echo $stale)" >&2
     fi
     if [ -n "$backup" ]; then
         echo "3.deploy.sh: the previous layout's manifests were saved to $backup" >&2
@@ -275,6 +298,7 @@ case "$action" in
         k delete deployment -l "app=ergo-b200,tp-size!=${TP_SIZE}" --ignore-not-found
         k apply -f "$out"
         wait_for_schedule "$backup" $((need + 1))
+        [ -z "$backup" ] || rm -f "$backup"
         # Only once the new engines are placed: until then the rollback above may bring back
         # engines that export to Tempo.
         if [ "$TRACE" = on ]; then
