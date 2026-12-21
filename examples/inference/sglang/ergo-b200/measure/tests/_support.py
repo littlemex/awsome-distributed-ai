@@ -14,11 +14,10 @@ import subprocess
 @contextlib.contextmanager
 def patched_kubectl(module, fake):
     """Monkeypatch `module.kubectl = fake` for the duration of the block and
-    always restore the original attribute afterwards, per the contract's
-    Interface section ("snapshot.py and verify_transport.py do `from kube
-    import kubectl, flag` and call the module-level name kubectl, so tests
-    still replace snapshot.kubectl / verify_transport.kubectl and restore
-    it")."""
+    always restore the original attribute afterwards: snapshot.py and
+    verify_transport.py do `from kube import kubectl, flag` and call the
+    module-level name kubectl, so tests still replace
+    snapshot.kubectl / verify_transport.kubectl and restore it."""
     original = module.kubectl
     module.kubectl = fake
     try:
@@ -64,11 +63,11 @@ def pod(name, uid, node=None, role=None, phase="Running", containers=None, termi
         ready=True, no_ready_condition=False, http_port=None):
     """A pod as `kubectl get pods -o json` would report it.
 
-    `terminating=True` sets `metadata.deletionTimestamp` (revision 2:
-    snapshot.py's `terminating` field is "true when metadata.deletionTimestamp
-    is set"). `ready` sets the pod's `Ready` condition (revision 3:
-    snapshot.py's `ready` field is "true when its Ready condition is
-    'True'"); `no_ready_condition=True` omits the condition entirely
+    `terminating=True` sets `metadata.deletionTimestamp`, which
+    snapshot.py's `terminating` field reads as true when it is set.
+    `ready` sets the pod's `Ready` condition, which snapshot.py's `ready`
+    field reads as true when it is `True`; `no_ready_condition=True`
+    omits the condition entirely
     (covering the real-world case of a pod with no Ready condition at all
     yet, e.g. still scheduling), which must also read as not ready."""
     labels = {"component": role} if role else {}
@@ -99,10 +98,6 @@ def node_obj(name, region=None):
     return {"kind": "Node", "metadata": {"name": name, "labels": labels}}
 
 
-def node_list(*nodes):
-    return {"kind": "List", "items": list(nodes)}
-
-
 def deployment(name, args, image="router:latest"):
     return {
         "metadata": {"name": name},
@@ -117,20 +112,18 @@ def deployments_list(*deployments):
 class SnapshotKubectl:
     """A fake `kubectl(*args)` for `snapshot.kubectl`.
 
-    `take` makes three kinds of call: a pod listing (engine pods by
-    `--pod-selector`, and -- revision 2 -- router pods by
-    `--router-selector`, both `get pods -l <selector>`), a node lookup
-    (`get node N1 N2 ...`), and a Deployment lookup (`get deployment -l
+    `take` makes two kinds of call: a pod listing (engine pods by
+    `--pod-selector`, and router pods by `--router-selector`, both
+    `get pods -l <selector>`), and a Deployment lookup (`get deployment -l
     <router-selector>`). Pod listings are told apart only by which selector
     string appears in the call's args, so `pods_by_selector` must have one
     entry per selector actually used (engine and router).
     """
 
-    def __init__(self, pods_by_selector, node_response, deployment_response, metrics_by_pod=None):
+    def __init__(self, pods_by_selector, deployment_response, metrics_by_pod=None):
         self.pods_by_selector = pods_by_selector
         # `get --raw .../pods/<name>:<port>/proxy/metrics`: the text to return, or an exception to raise.
         self.metrics_by_pod = metrics_by_pod or {}
-        self.node_response = node_response
         self.deployment_response = deployment_response
         self.calls = []
 
@@ -148,11 +141,6 @@ class SnapshotKubectl:
                 if selector in args:
                     return json.dumps(doc)
             raise AssertionError(f"SnapshotKubectl: no canned pods response matches {args!r}")
-        if "node" in args:
-            value = self.node_response
-            if isinstance(value, BaseException) or (isinstance(value, type) and issubclass(value, BaseException)):
-                raise value
-            return json.dumps(value)
         if any(tok in args for tok in ("deployment", "deployments", "deploy")):
             return json.dumps(self.deployment_response)
         raise AssertionError(f"SnapshotKubectl: unhandled kubectl call {args!r}")

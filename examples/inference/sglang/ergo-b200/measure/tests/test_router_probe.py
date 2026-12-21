@@ -1,8 +1,7 @@
-"""measure/router_probe.py (new in revision 5, runs in the Job): polls the
-router's /metrics until the expected workers are registered, then polls
+"""measure/router_probe.py (runs in the Job): polls the router's
+/metrics until the expected workers are registered, then polls
 `/v1/completions` until one answers 200, both inside one shared deadline.
-Contract: CONTRACT.md, "## Revision 5", section
-"measure/router_probe.py (new, runs in the Job)".
+See README.md's `router_probe.py` row.
 
 Pure functions (`expected_workers`, `registered`, `matches`, `wait`) are
 tested directly; `wait` takes `fetch`/`post`/`clock`/`sleep` as injected
@@ -16,7 +15,7 @@ import unittest
 
 import router_probe
 
-from _support import run_main
+from tests._support import run_main
 
 # Real /metrics text (coordinator-supplied, captured from live routers;
 # the two worker_url addresses are replaced with documentation-range IPs
@@ -322,9 +321,10 @@ class WaitSharedDeadlineTests(unittest.TestCase):
 
 @contextlib.contextmanager
 def patched_wait(fake):
-    """Monkeypatch `router_probe.wait = fake` so the CLI contract (argument
-    wiring, stdout, exit code) can be tested without any real network or
-    real waiting, the same way other modules' tests replace `kubectl`."""
+    """Monkeypatch `router_probe.wait = fake` so the CLI's own behaviour
+    (argument wiring, stdout, exit code) can be tested without any real
+    network or real waiting, the same way other modules' tests replace
+    `kubectl`."""
     original = router_probe.wait
     router_probe.wait = fake
     try:
@@ -344,8 +344,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(status, 0)
 
     def test_a_reason_from_wait_is_printed_and_exits_1(self):
-        # The reason goes to stdout specifically (confirmed by the
-        # coordinator's Revision 5 clarification), not just "somewhere".
+        # The reason goes to stdout specifically, not just "somewhere".
         reason = "router has not registered agg=1 within 60 s (last: no sgl_router_workers)"
         with patched_wait(lambda *a, **kw: reason):
             status, stdout, _stderr = run_main(router_probe.main, cli_argv())

@@ -1,12 +1,11 @@
 """verify_transport.py (SGLang only, no request of its own): `baseline`
 asserts the launch plan and takes the EFA counters before; `check` reads
-them again and decides the transport status. Contract: CONTRACT.md,
-section "verify_transport.py" (revision 2), "## Revision 3", section
-"verify_transport.py" (check() now judges each prefill node's own delta
-individually, not just the cross-node sum), and "## Revision 4", section
-"verify_transport.py" (baseline's engines are the selector's pods for
-which serving(pod_record(p)) holds; readers are unaffected, still just
-phase Running).
+them again and decides the transport status. See README.md's
+`verify_transport.py` row and "How a run is decided"'s `VALIDATED`
+paragraph. `check` judges each prefill node's own delta individually,
+not just the cross-node sum, and `baseline`'s engines are the
+selector's pods for which `serving(pod_record(p))` holds; readers are
+unaffected, still just phase Running.
 """
 from __future__ import annotations
 
@@ -17,7 +16,7 @@ from pathlib import Path
 
 import verify_transport
 
-from _support import FakeKubectl, patched_kubectl, pod, pods_list, run_main
+from tests._support import FakeKubectl, patched_kubectl, pod, pods_list, run_main
 
 NS = "ergo"
 SELECTOR = "app=ergo-pd"
@@ -27,7 +26,6 @@ GOOD_PLAN = {
     "args": ["python3", "-m", "sglang.launch_server", "--disaggregation-mode", "prefill", "--disaggregation-transfer-backend", "nixl"],
     "env": {"FI_PROVIDER": "efa", "SGLANG_DISAGGREGATION_NIXL_BACKEND": "LIBFABRIC", "FI_EFA_ENABLE_SHM_TRANSFER": "1"},
 }
-INSTALLED = {"installed_versions": {"sglang": "0.4.0", "nixl": "0.2.0"}}
 
 
 def engine_plan(role, **env_overrides):
@@ -44,7 +42,8 @@ def baseline_argv(output, selector=SELECTOR, counter_selector=COUNTER_SELECTOR, 
 class BaselineLaunchAssertTests(unittest.TestCase):
     """baseline asserts FI_PROVIDER=efa, --disaggregation-transfer-backend
     nixl and SGLANG_DISAGGREGATION_NIXL_BACKEND=LIBFABRIC before trusting a
-    pod's role."""
+    pod's role, rejecting with a SystemExit that names the setting; via
+    run_main that is status 1 with the setting named in the message."""
 
     def _run_baseline(self, plans, counter_responses=None):
         engine_pods = pods_list(pod("p1", "u1", "node-1"), pod("d1", "u2", "node-1"))
@@ -52,34 +51,36 @@ class BaselineLaunchAssertTests(unittest.TestCase):
         fake = FakeKubectl(
             pods_by_selector={SELECTOR: engine_pods, COUNTER_SELECTOR: counter_pods},
             exec_responses={
-                "p1": [plans["p1"], INSTALLED],
-                "d1": [plans["d1"], INSTALLED],
+                "p1": [plans["p1"]],
+                "d1": [plans["d1"]],
                 "reader-node-1": [counter_responses or {"/sys/.../rdma_write_bytes": 0}],
             },
         )
         with tempfile.TemporaryDirectory() as d:
             out = Path(d) / "baseline.json"
             with patched_kubectl(verify_transport, fake):
-                # A bad launch plan must be rejected, whether the implementation
-                # lets a bare `assert` propagate (unittest sees the exception
-                # escape here) or catches it and exits with status 1 - either
-                # is a correct rejection; only a *silent* accept is wrong.
-                try:
-                    status, _out, _err = run_main(verify_transport.main, baseline_argv(out))
-                except AssertionError:
-                    return
-            self.assertEqual(status, 1, "a bad launch plan must not be accepted")
+                status, _out, err = run_main(verify_transport.main, baseline_argv(out))
+            self.assertFalse(out.exists(), "a bad launch plan must not be accepted")
+        return status, err
 
     def test_wrong_fi_provider_is_refused(self):
-        self._run_baseline({"p1": engine_plan("prefill", FI_PROVIDER="tcp"), "d1": engine_plan("decode")})
+        status, err = self._run_baseline({"p1": engine_plan("prefill", FI_PROVIDER="tcp"), "d1": engine_plan("decode")})
+        self.assertEqual(status, 1)
+        self.assertIn("FI_PROVIDER", err)
 
     def test_wrong_transfer_backend_is_refused(self):
         bad = dict(engine_plan("prefill"))
         bad["args"] = [a if a != "nixl" else "rdma" for a in bad["args"]]
-        self._run_baseline({"p1": bad, "d1": engine_plan("decode")})
+        status, err = self._run_baseline({"p1": bad, "d1": engine_plan("decode")})
+        self.assertEqual(status, 1)
+        self.assertIn("--disaggregation-transfer-backend", err)
 
     def test_wrong_nixl_backend_env_is_refused(self):
-        self._run_baseline({"p1": engine_plan("prefill", SGLANG_DISAGGREGATION_NIXL_BACKEND="UCX"), "d1": engine_plan("decode")})
+        status, err = self._run_baseline(
+            {"p1": engine_plan("prefill", SGLANG_DISAGGREGATION_NIXL_BACKEND="UCX"), "d1": engine_plan("decode")}
+        )
+        self.assertEqual(status, 1)
+        self.assertIn("SGLANG_DISAGGREGATION_NIXL_BACKEND", err)
 
 
 class BaselineRoleSetTests(unittest.TestCase):
@@ -88,7 +89,7 @@ class BaselineRoleSetTests(unittest.TestCase):
         counter_pods = pods_list(*(pod(f"reader-{p.get('spec', {}).get('nodeName')}", f"ur-{i}", p["spec"]["nodeName"]) for i, p in enumerate(pods)))
         exec_responses = {}
         for name, plan in roles_plans.items():
-            exec_responses[name] = [plan, INSTALLED]
+            exec_responses[name] = [plan]
         for i, p in enumerate(pods):
             exec_responses[f"reader-{p['spec']['nodeName']}"] = [{"/sys/.../rdma_write_bytes": 0}]
         fake = FakeKubectl(pods_by_selector={SELECTOR: engine_pods, COUNTER_SELECTOR: counter_pods}, exec_responses=exec_responses)
@@ -112,8 +113,8 @@ class BaselineRoleSetTests(unittest.TestCase):
 
 
 class EngineServingFilterTests(unittest.TestCase):
-    """Revision 4: "baseline treats as engines the pods of --selector for
-    which serving(pod_record(p)) holds. Readers stay 'phase Running'." A
+    """baseline treats as engines the pods of --selector for which
+    serving(pod_record(p)) holds; readers stay "phase Running" only. A
     terminating or not-Ready engine pod (even if phase Running) must not
     count as an engine at all -- but the same conditions on a *reader* pod
     must not matter, only its phase."""
@@ -134,8 +135,8 @@ class EngineServingFilterTests(unittest.TestCase):
         engine_pods = pods_list(pod("p1", "u1", "node-1", terminating=True), pod("d1", "u2", "node-1"))
         counter_pods = pods_list(pod("reader-node-1", "ur", "node-1"))
         exec_responses = {
-            "p1": [engine_plan("prefill"), INSTALLED],
-            "d1": [engine_plan("decode"), INSTALLED],
+            "p1": [engine_plan("prefill")],
+            "d1": [engine_plan("decode")],
             "reader-node-1": [{"/sys/.../rdma_write_bytes": 0}],
         }
         status, written = self._run_baseline(engine_pods, counter_pods, exec_responses)
@@ -146,8 +147,8 @@ class EngineServingFilterTests(unittest.TestCase):
         engine_pods = pods_list(pod("p1", "u1", "node-1", ready=False), pod("d1", "u2", "node-1"))
         counter_pods = pods_list(pod("reader-node-1", "ur", "node-1"))
         exec_responses = {
-            "p1": [engine_plan("prefill"), INSTALLED],
-            "d1": [engine_plan("decode"), INSTALLED],
+            "p1": [engine_plan("prefill")],
+            "d1": [engine_plan("decode")],
             "reader-node-1": [{"/sys/.../rdma_write_bytes": 0}],
         }
         status, written = self._run_baseline(engine_pods, counter_pods, exec_responses)
@@ -166,8 +167,8 @@ class EngineServingFilterTests(unittest.TestCase):
         )
         counter_pods = pods_list(pod("reader-node-1", "ur", "node-1"))
         exec_responses = {
-            "p1": [engine_plan("prefill"), INSTALLED],
-            "d1": [engine_plan("decode"), INSTALLED],
+            "p1": [engine_plan("prefill")],
+            "d1": [engine_plan("decode")],
             "reader-node-1": [{"/sys/.../rdma_write_bytes": 0}],
         }
         status, written = self._run_baseline(engine_pods, counter_pods, exec_responses)
@@ -180,8 +181,8 @@ class EngineServingFilterTests(unittest.TestCase):
         engine_pods = pods_list(pod("p1", "u1", "node-1"), pod("d1", "u2", "node-1"))
         counter_pods = pods_list(pod("reader-node-1", "ur", "node-1", terminating=True, ready=False))
         exec_responses = {
-            "p1": [engine_plan("prefill"), INSTALLED],
-            "d1": [engine_plan("decode"), INSTALLED],
+            "p1": [engine_plan("prefill")],
+            "d1": [engine_plan("decode")],
             "reader-node-1": [{"/sys/.../rdma_write_bytes": 0}],
         }
         status, written = self._run_baseline(engine_pods, counter_pods, exec_responses)
@@ -197,8 +198,8 @@ class BaselineCounterReaderTests(unittest.TestCase):
         fake = FakeKubectl(
             pods_by_selector={SELECTOR: engine_pods, COUNTER_SELECTOR: counter_pods},
             exec_responses={
-                "p1": [engine_plan("prefill"), INSTALLED],
-                "d1": [engine_plan("decode"), INSTALLED],
+                "p1": [engine_plan("prefill")],
+                "d1": [engine_plan("decode")],
                 "reader-node-1": [{"/sys/.../rdma_write_bytes": 0}],
             },
         )
@@ -215,8 +216,8 @@ class BaselineCounterReaderTests(unittest.TestCase):
         fake = FakeKubectl(
             pods_by_selector={SELECTOR: engine_pods, COUNTER_SELECTOR: counter_pods},
             exec_responses={
-                "p1": [engine_plan("prefill"), INSTALLED],
-                "d1": [engine_plan("decode"), INSTALLED],
+                "p1": [engine_plan("prefill")],
+                "d1": [engine_plan("decode")],
                 "reader-node-1": [{"/sys/.../rdma_write_bytes": 500}],
             },
         )
@@ -230,16 +231,15 @@ class BaselineCounterReaderTests(unittest.TestCase):
         self.assertEqual(doc["counter_pods"], {"node-1": "reader-node-1"})
 
     def test_a_reader_with_no_rdma_counter_key_fails_naming_the_node(self):
-        # Revision 2: "a reader whose counter read has no key ending
-        # rdma_write_bytes or rdma_read_bytes -> exit 1 with stderr naming
-        # the node."
+        # A reader whose counter read has no key ending rdma_write_bytes
+        # or rdma_read_bytes refuses with exit 1, stderr naming the node.
         engine_pods = pods_list(pod("p1", "u1", "node-1"), pod("d1", "u2", "node-1"))
         counter_pods = pods_list(pod("reader-node-1", "ur", "node-1"))
         fake = FakeKubectl(
             pods_by_selector={SELECTOR: engine_pods, COUNTER_SELECTOR: counter_pods},
             exec_responses={
-                "p1": [engine_plan("prefill"), INSTALLED],
-                "d1": [engine_plan("decode"), INSTALLED],
+                "p1": [engine_plan("prefill")],
+                "d1": [engine_plan("decode")],
                 # No key ends in rdma_write_bytes or rdma_read_bytes.
                 "reader-node-1": [{"/sys/.../some_other_counter": 0}],
             },
@@ -276,9 +276,9 @@ class BaselinePrefillNodesTests(unittest.TestCase):
         fake = FakeKubectl(
             pods_by_selector={SELECTOR: engine_pods, COUNTER_SELECTOR: counter_pods},
             exec_responses={
-                "p1": [engine_plan("prefill"), INSTALLED],
-                "p2": [engine_plan("prefill"), INSTALLED],
-                "d1": [engine_plan("decode"), INSTALLED],
+                "p1": [engine_plan("prefill")],
+                "p2": [engine_plan("prefill")],
+                "d1": [engine_plan("decode")],
                 "reader-node-1": [{"/sys/.../rdma_write_bytes": 0}],
                 "reader-node-2": [{"/sys/.../rdma_write_bytes": 0}],
                 "reader-node-3": [{"/sys/.../rdma_write_bytes": 0}],
@@ -300,14 +300,13 @@ def make_baseline(placement, shm_off, before_bytes, counter_pods, prefill_nodes=
         "namespace": NS,
         "roles": {"p1": "prefill", "d1": "decode"},
         "nodes": {"p1": "node-1", "d1": "node-1" if placement == "same-node" else "node-2"},
-        "versions": {"p1": INSTALLED, "d1": INSTALLED},
         "launches": {"p1": engine_plan("prefill"), "d1": engine_plan("decode")},
         "placement": placement,
         "efa_shm_transfer_disabled": shm_off,
         "counter_pods": counter_pods,
         "before_bytes": before_bytes,
-        # Revision 2: p1 (prefill) is always on node-1 in these baselines,
-        # so the default scopes the delta sum to node-1's reader only.
+        # p1 (prefill) is always on node-1 in these baselines, so the
+        # default scopes the delta sum to node-1's reader only.
         "prefill_nodes": prefill_nodes if prefill_nodes is not None else ["node-1"],
     }
 
@@ -353,8 +352,8 @@ class CheckStatusTests(unittest.TestCase):
         self.assertEqual(doc["status"], "VALIDATED")
 
     def test_separate_nodes_sum_is_scoped_to_prefill_nodes_only(self):
-        # Revision 2: the delta sum is "over the readers of prefill_nodes
-        # only." node-1 is prefill (counted); node-2 is decode (ignored),
+        # The delta sum is over the readers of prefill_nodes only:
+        # node-1 is prefill (counted); node-2 is decode (ignored),
         # even though its reader also shows a rise.
         baseline = make_baseline("separate-nodes", shm_off=False,
                                   before_bytes={"reader-node-1": {"rdma_write_bytes": 1000}, "reader-node-2": {"rdma_write_bytes": 0}},
@@ -366,8 +365,8 @@ class CheckStatusTests(unittest.TestCase):
         self.assertEqual(doc["rdma_counter_delta_bytes"], 4000, "the decode node's (node-2) rise must not be added in")
 
     def test_a_decode_node_rise_alone_does_not_validate_the_transport(self):
-        # Fact #3 from the contract preamble: a KV transfer increments the
-        # RDMA counters of the *sending* (prefill) node only, so a rise on
+        # A KV transfer increments the RDMA counters of the *sending*
+        # (prefill) node only, so a rise on
         # the decode node's reader, with none on the prefill node's, must
         # not be mistaken for a validated transfer.
         baseline = make_baseline("separate-nodes", shm_off=False,
@@ -387,8 +386,8 @@ class CheckStatusTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(doc["status"], "UNVALIDATED")
         self.assertEqual(doc["rdma_counter_delta_bytes"], 0)
-        # Revision 3 pins the exact reason text: "the EFA RDMA byte
-        # counters did not move on <node>[, <node>...]".
+        # The exact reason text: "the EFA RDMA byte counters did not
+        # move on <node>[, <node>...]".
         self.assertEqual(doc["reason"], "the EFA RDMA byte counters did not move on node-1")
 
     def test_a_validated_status_has_a_null_reason(self):
@@ -399,9 +398,9 @@ class CheckStatusTests(unittest.TestCase):
         self.assertIsNone(doc["reason"])
 
     def test_a_gone_reader_pods_exact_reason_names_the_pod_and_exit_code(self):
-        # Revision 2 pins the exact reason text: "could not read the
-        # counters again on <reader pod>: exit <returncode>" (no command
-        # text) -- not just "some non-null reason".
+        # The exact reason text: "could not read the counters again on
+        # <reader pod>: exit <returncode>" (no command text) -- not just
+        # "some non-null reason".
         baseline = make_baseline("same-node", shm_off=True, before_bytes={"reader-node-1": {"rdma_write_bytes": 1000}},
                                   counter_pods={"node-1": "reader-node-1"})
         fake = FakeKubectl(gone_pods={"reader-node-1": 1})
@@ -430,8 +429,8 @@ class CheckStatusTests(unittest.TestCase):
 
 def make_multi_prefill_baseline(prefill_nodes, decode_node, counter_pods, before_bytes):
     """A `check --baseline` doc with more than one prefill node, for the
-    revision-3 per-node validation rule. `check` only reads these fields
-    off the baseline FILE; it never recomputes roles/placement itself."""
+    per-node validation rule. `check` only reads these fields off the
+    baseline FILE; it never recomputes roles/placement itself."""
     nodes = {f"p{i}": node for i, node in enumerate(prefill_nodes)}
     nodes["d1"] = decode_node
     roles = {name: "prefill" for name in nodes if name != "d1"}
@@ -442,7 +441,6 @@ def make_multi_prefill_baseline(prefill_nodes, decode_node, counter_pods, before
         "namespace": NS,
         "roles": roles,
         "nodes": nodes,
-        "versions": {name: INSTALLED for name in nodes},
         "launches": {name: engine_plan("prefill" if roles[name] == "prefill" else "decode") for name in nodes},
         "placement": "separate-nodes",
         "efa_shm_transfer_disabled": False,
@@ -453,8 +451,8 @@ def make_multi_prefill_baseline(prefill_nodes, decode_node, counter_pods, before
 
 
 class MultiPrefillNodeCheckTests(unittest.TestCase):
-    """Revision 3: "status UNVALIDATED when any prefill node's reader
-    shows no positive delta ... reason names it/them (sorted)." This is a
+    """Status is UNVALIDATED when any prefill node's reader shows no
+    positive delta, and the reason names it/them (sorted). This is a
     per-node check, not merely the cross-node sum (CheckStatusTests above
     already covers the single-prefill-node case, where the two readings
     cannot be told apart)."""

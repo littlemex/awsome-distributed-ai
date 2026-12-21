@@ -11,7 +11,7 @@ from pathlib import Path
 
 import trace_query
 
-from _support import run_main
+from tests._support import run_main
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 

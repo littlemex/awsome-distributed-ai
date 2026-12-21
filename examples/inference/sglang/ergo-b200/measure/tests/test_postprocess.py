@@ -1,12 +1,8 @@
 """postprocess.py: per rate, from profile_export.jsonl and the rate's
 AIPerf log, counts by kind out of every profiling call, worst gap between
 chunks, AIPerf version, load-side warnings, send delay; marks a rate
-invalid with reasons. Contract: CONTRACT.md, section "postprocess.py"
-(revision 2), "## Revision 3", section "postprocess.py" (`--osl`,
-`short_outputs`/`short_output`, `distinct_prompts`/`prompts_repeated`, a
-new reasons order), and "## Revision 4", section "postprocess.py"
-(`distinct_prompts`/`records` now count every record, warmup included,
-not only profiling records).
+invalid with reasons. See README.md's "postprocess.py" row and "How a
+run is decided" for the fields and the reasons a rate is invalid.
 
 Fixtures are real AIPerf 0.15.0 records captured against this example's pd
 layout with the router's --stream-idle-timeout-secs set to 5 (see
@@ -22,7 +18,7 @@ from pathlib import Path
 
 import postprocess
 
-from _support import run_main
+from tests._support import run_main
 
 FIXTURES = Path(__file__).parent / "fixtures" / "aiperf"
 IDLE_TIMEOUT_S = 5
@@ -41,8 +37,7 @@ DEFAULT_DURATION_S = 3
 # itself.
 DEFAULT_OSL = 200
 
-# postprocess.py's own invalid_reasons order (CONTRACT.md, "## Revision 3",
-# section "postprocess.py": "invalid_reasons order").
+# postprocess.py's own invalid_reasons order (postprocess.REASONS).
 REASONS_ORDER = (
     "export_missing",
     "export_unreadable",
@@ -89,12 +84,12 @@ def jsonl_lines(path):
 
 
 class FixtureCaseTests(unittest.TestCase):
-    """The four captured cases, read straight off disk (CONTRACT.md leaves
-    the exact field names and error shapes to these real records, not to
-    the contract text). The three whitelisted "no workers" 503 codes
-    (CONTRACT.md's second preamble fact) include `no_decode_workers_
-    available`, the code the real router actually sends, so these fixture
-    outcomes are unchanged by the revision-2 503 classification rule."""
+    """The four captured cases, read straight off disk: their exact field
+    names and error shapes come from these real records, not from a
+    written-out rule. The three whitelisted "no workers" 503 codes
+    (postprocess.NO_WORKER_CODES) include `no_decode_workers_available`,
+    the code the real router actually sends, so these fixture outcomes
+    exercise that classification rule as it really fires."""
 
     def _run(self, case):
         with tempfile.TemporaryDirectory() as d:
@@ -117,19 +112,17 @@ class FixtureCaseTests(unittest.TestCase):
         self.assertFalse(rate["invalid"])
         self.assertEqual(rate["invalid_reasons"], [])
         self.assertIn("rate 1 calls=3 succeeded=3 failures=0/0/0 cancelled=0 invalid=false", stdout)
-        # Revision 2 additions: FILE gets duration_s, each rate gets
-        # offered_expected = R * duration_s = 1 * 3.
+        # FILE holds duration_s, and each rate gets offered_expected =
+        # R * duration_s = 1 * 3.
         self.assertEqual(doc["duration_s"], DEFAULT_DURATION_S)
         self.assertEqual(rate["offered_expected"], 3)
-        # Revision 3 addition, field updated by the Revision 5
-        # clarification: the fixture's 3 profiling calls all have
-        # usage_completion_tokens 200 (>= osl/2 = 100), so short_output
-        # does not fire here.
+        # The fixture's 3 profiling calls all have usage_completion_tokens
+        # 200 (>= osl/2 = 100), so short_output does not fire here.
         self.assertEqual(rate["short_outputs"], 0)
-        # Revision 4: distinct_prompts and records both count every record
-        # of the export, warmup included (1 warmup + 3 profiling = 4, all
-        # with distinct conversation_ids), so prompts_repeated also does
-        # not fire here.
+        # distinct_prompts and records both count every record of the
+        # export, warmup included (1 warmup + 3 profiling = 4, all with
+        # distinct conversation_ids), so prompts_repeated also does not
+        # fire here.
         self.assertEqual(rate["records"], 4)
         self.assertEqual(rate["distinct_prompts"], 4)
         self.assertNotIn("prompts_repeated", rate["invalid_reasons"])
@@ -138,10 +131,10 @@ class FixtureCaseTests(unittest.TestCase):
         # fixtures/README.md: "3 successful, 2 ended by the router's idle
         # timeout ..., 2 answered 503 ...", expected "valid, failures 2/2/0".
         # Neither router_stream_idle_timeout nor http_503_no_workers makes a
-        # rate invalid by itself (CONTRACT.md's invalid-rate list has no
-        # such condition). The fixture's 503 code is no_decode_workers_
-        # available, in the revision-2 whitelist, so it still counts as
-        # http_503_no_workers (not "other").
+        # rate invalid by itself (README.md's "A rate is invalid when"
+        # list has no such condition). The fixture's 503 code is
+        # no_decode_workers_available, in postprocess.NO_WORKER_CODES, so
+        # it still counts as http_503_no_workers (not "other").
         status, stdout, _doc, rate = self._run("failures")
         self.assertEqual(status, 0)
         self.assertEqual(rate["calls"], 7)
@@ -154,8 +147,8 @@ class FixtureCaseTests(unittest.TestCase):
 
     def test_cancelled_is_invalid_with_cancelled_calls_and_not_counted_as_a_failure(self):
         # fixtures/README.md: "2 successful, 1 cancelled by AIPerf",
-        # expected "invalid: cancelled_calls". CONTRACT.md: "cancelled
-        # records are counted in cancelled and not in failures."
+        # expected "invalid: cancelled_calls". A cancelled record is
+        # counted in cancelled and not in failures.
         status, _stdout, _doc, rate = self._run("cancelled")
         self.assertEqual(status, 0)
         self.assertEqual(rate["calls"], 3)
@@ -199,10 +192,9 @@ class EditedFixtureTests(unittest.TestCase):
         self.assertTrue(rate["invalid"])
 
     def test_a_missing_exit_code_file_is_also_aiperf_exit_nonzero(self):
-        # Background (postprocess.py today): exit_code is None when the file
-        # is absent, and `exit_code != 0` is then True, so a run that never
-        # wrote exit-code is treated the same as a nonzero one rather than
-        # ignored. CONTRACT.md does not spell this case out itself.
+        # exit_code is None when the file is absent, and `exit_code != 0`
+        # is then True, so a run that never wrote exit-code is treated the
+        # same as a nonzero one rather than ignored.
         status, rate = self._run_edited("ok", lambda d: (d / "exit-code").unlink())
         self.assertEqual(status, 0)
         self.assertIsNone(rate["exit_code"])
@@ -214,8 +206,8 @@ class EditedFixtureTests(unittest.TestCase):
         self.assertEqual(rate["calls"], 0)
         self.assertEqual(rate["succeeded"], 0)
         # Not also no_profiling_records / no_successful_call / rate_not_
-        # offered: those require the export file to exist (CONTRACT.md /
-        # the REASONS codes are distinct for a reason).
+        # offered: those require the export file to exist, so the
+        # REASONS codes stay distinct.
         self.assertEqual(rate["invalid_reasons"], ["export_missing"])
 
     def test_an_empty_export_file_is_no_profiling_records_not_export_missing(self):
@@ -262,11 +254,11 @@ class EditedFixtureTests(unittest.TestCase):
         self.assertEqual(rate["invalid_reasons"], ["no_successful_call"])
 
     def test_a_503_code_outside_the_no_target_whitelist_is_other_not_http_503(self):
-        # CONTRACT.md preamble fact #2 (revision 2): only no_healthy_
-        # workers, no_prefill_workers_available, no_decode_workers_
-        # available and breaker_open mean "nothing to send to"; other 503
-        # codes such as worker_misconfigured are not "no workers" and must
-        # fall into "other".
+        # Only no_healthy_workers, no_prefill_workers_available,
+        # no_decode_workers_available and breaker_open mean "nothing to
+        # send to" (postprocess.NO_WORKER_CODES); other 503 codes such as
+        # worker_misconfigured are not "no workers" and must fall into
+        # "other".
         def edit(case_dir):
             template = json.loads(
                 [l for l in jsonl_lines(FIXTURES / "failures" / "aiperf" / "profile_export.jsonl") if '"code":503' in l or '"code": 503' in l][0]
@@ -285,11 +277,11 @@ class EditedFixtureTests(unittest.TestCase):
         self.assertEqual(rate["invalid_reasons"], ["other_failures"])
 
     def test_an_idle_shaped_disconnect_with_an_error_code_present_is_other_not_idle_timeout(self):
-        # CONTRACT.md (revision 2): router_stream_idle_timeout requires
-        # error.type == ServerDisconnectedError *and no error.code*. Adding
-        # a code key, even one that is not 503, must disqualify it from
-        # both http_503_no_workers and router_stream_idle_timeout, landing
-        # it in "other".
+        # router_stream_idle_timeout requires error.type ==
+        # ServerDisconnectedError *and no error.code* (postprocess.kind).
+        # Adding a code key, even one that is not 503, must disqualify it
+        # from both http_503_no_workers and router_stream_idle_timeout,
+        # landing it in "other".
         def edit(case_dir):
             idle_lines = [
                 l for l in jsonl_lines(FIXTURES / "failures" / "aiperf" / "profile_export.jsonl")
@@ -308,9 +300,9 @@ class EditedFixtureTests(unittest.TestCase):
         self.assertEqual(rate["invalid_reasons"], ["other_failures"])
 
     def test_a_long_silent_disconnect_of_a_different_error_type_is_other_not_idle_timeout(self):
-        # CONTRACT.md (revision 2): router_stream_idle_timeout requires
-        # error.type == "ServerDisconnectedError" specifically, not merely
-        # "no error.code plus a long silence". Reusing the fixture's own
+        # router_stream_idle_timeout requires error.type ==
+        # "ServerDisconnectedError" specifically, not merely "no
+        # error.code plus a long silence". Reusing the fixture's own
         # idle-timeout record (no code, silence >= stream_idle_timeout_s)
         # but with its type changed to something else must still fall into
         # "other": dropping the type check from kind() would wrongly count
@@ -417,15 +409,68 @@ class GoodputTests(unittest.TestCase):
         self.assertIsNone(rate["aiperf_goodput"])
 
 
+def success_record(conversation_id, chunks, ttft, delay_ms, tokens=DEFAULT_OSL):
+    """A minimal successful profiling record: chunks is inter_chunk_latency (ms), ttft is
+    time_to_first_token (ms), delay_ms is request_start_ns - credit_issued_ns in ms."""
+    credit_issued_ns = 1_000_000_000
+    request_start_ns = credit_issued_ns + round(delay_ms * postprocess.NS_PER_MS)
+    return {
+        "metadata": {"conversation_id": conversation_id, "benchmark_phase": "profiling",
+                     "credit_issued_ns": credit_issued_ns, "request_start_ns": request_start_ns},
+        "metrics": {"inter_chunk_latency": {"value": chunks, "unit": "ms"},
+                    "time_to_first_token": {"value": ttft, "unit": "ms"},
+                    "usage_completion_tokens": {"value": tokens, "unit": "tokens"}},
+    }
+
+
+class LatencySummaryTests(unittest.TestCase):
+    """ttft_ms, worst_itl_ms and send_delay_ms must be the exact per-call figures summary()
+    computes, not just "some number": each is wrong in a different way (percentile() returning
+    the smallest value, or the worst gap of a call using min(chunks) instead of max(chunks)) while
+    every other assertion in this file still passes, since none of them pins an exact value."""
+
+    def _run(self, records):
+        with tempfile.TemporaryDirectory() as d:
+            case_dir = Path(d) / "case" / "aiperf"
+            case_dir.mkdir(parents=True)
+            (case_dir / "profile_export.jsonl").write_text("\n".join(json.dumps(r) for r in records) + "\n")
+            (case_dir / "profile_export_aiperf.json").write_text(json.dumps({"aiperf_version": PINNED_VERSION}))
+            (case_dir.parent / "exit-code").write_text("0\n")
+            out = Path(d) / "postprocess.json"
+            status, _stdout, _stderr = run_postprocess([("1", str(case_dir.parent))], out)
+            rate = json.loads(out.read_text())["rates"]["1"]
+        return status, rate
+
+    def test_the_three_summaries_match_hand_computed_percentiles(self):
+        # Three calls with distinct, hand-chosen chunk gaps, ttft and send
+        # delays. percentile()'s nearest-rank formula over 3 values puts
+        # p50 at the middle value and p99 (and max) at the largest.
+        records = [
+            success_record("call-a", chunks=[5, 1, 9], ttft=100, delay_ms=10),
+            success_record("call-b", chunks=[2, 2, 2], ttft=300, delay_ms=50),
+            success_record("call-c", chunks=[7, 3], ttft=200, delay_ms=20),
+        ]
+        status, rate = self._run(records)
+        self.assertEqual(status, 0)
+        self.assertEqual(rate["calls"], 3)
+        self.assertEqual(rate["succeeded"], 3)
+        # worst_itl per call: max([5,1,9])=9, max([2,2,2])=2, max([7,3])=7 -> sorted [2, 7, 9].
+        self.assertEqual(rate["worst_itl_ms"], {"p50": 7, "p99": 9, "max": 9})
+        # ttft per call: 100, 300, 200 -> sorted [100, 200, 300].
+        self.assertEqual(rate["ttft_ms"], {"p50": 200, "p99": 300})
+        # send delay per call: 10, 50, 20 -> sorted [10, 20, 50].
+        self.assertEqual(rate["send_delay_ms"], {"p50": 20, "p99": 50, "max": 50})
+
+
 class ShortOutputTests(unittest.TestCase):
-    """Revision 3 introduced --osl N and short_output; the Revision 5
-    clarification "short_output counts the server's tokens" replaces the
-    field it reads: "short_output uses usage_completion_tokens (unwrapped)
-    ... instead of output_sequence_length. Absent or below --osl / 2 is
-    short." Motivating fact: a real agg call had usage_completion_tokens
-    200 (and 200 chunks) but output_sequence_length 89, because AIPerf
-    re-tokenizes the returned text; short_output must follow the server's
-    own count, not AIPerf's recount."""
+    """short_output reads usage_completion_tokens (unwrapped), the
+    server's own count from the stream's usage, not AIPerf's
+    output_sequence_length recount; a call with a usage absent or below
+    --osl / 2 is short. Motivating fact: a real agg call had
+    usage_completion_tokens 200 (and 200 chunks) but output_sequence_
+    length 89, because AIPerf re-tokenizes the returned text;
+    short_output must follow the server's own count, not AIPerf's
+    recount."""
 
     def _edit_one_successful_record(self, case_dir, usage_completion_tokens, output_sequence_length=200):
         # The "ok" fixture's last jsonl line is a profiling success
@@ -504,13 +549,10 @@ class ShortOutputTests(unittest.TestCase):
 
 
 class DistinctPromptsTests(unittest.TestCase):
-    """Revision 4: "distinct_prompts counts the distinct metadata.
-    conversation_id over every record of the export, warmup included;
-    prompts_repeated when distinct_prompts is below the number of
-    records. Rate dict adds "records": int (every record, warmup
-    included)." This replaces revision 3's narrower "over profiling
-    records ... below calls" -- the warmup record now counts on both
-    sides of the comparison."""
+    """distinct_prompts counts the distinct metadata.conversation_id over
+    every record of the export, warmup included; prompts_repeated fires
+    when distinct_prompts is below records, the count of every record
+    (warmup included too)."""
 
     def test_records_counts_every_record_including_warmup(self):
         with tempfile.TemporaryDirectory() as d:
@@ -549,8 +591,8 @@ class DistinctPromptsTests(unittest.TestCase):
         self.assertTrue(rate["invalid"])
 
     def test_a_repeated_conversation_id_shared_with_the_warmup_record_also_counts(self):
-        # The defining revision-4 behaviour: the warmup record participates
-        # in the distinctness count too, not only the profiling calls.
+        # The warmup record participates in the distinctness count too,
+        # not only the profiling calls.
         def edit(case_dir):
             jsonl_path = case_dir / "aiperf" / "profile_export.jsonl"
             records = [json.loads(l) for l in jsonl_lines(jsonl_path)]
@@ -583,8 +625,8 @@ class DistinctPromptsTests(unittest.TestCase):
 
 class OfferedExpectedTests(unittest.TestCase):
     """offered_expected = R * duration-s; rate_not_offered when calls falls
-    more than 4*sqrt(offered_expected) short of it (CONTRACT.md, revision
-    2)."""
+    more than 4*sqrt(offered_expected) short of it (postprocess.
+    OFFERED_SIGMAS)."""
 
     def _run(self, rate_label, duration_s):
         with tempfile.TemporaryDirectory() as d:
@@ -616,8 +658,7 @@ class OfferedExpectedTests(unittest.TestCase):
 class ExportUnreadableTests(unittest.TestCase):
     """A record that is not JSON, or lacks a field the count needs, is
     export_unreadable; counting stops for that rate only, never an
-    exception, and other rate-dirs in the same run are unaffected
-    (CONTRACT.md, revision 2)."""
+    exception, and other rate-dirs in the same run are unaffected."""
 
     def test_a_malformed_json_line_after_good_calls_is_export_unreadable_without_losing_them(self):
         with tempfile.TemporaryDirectory() as d:
@@ -671,16 +712,14 @@ class ExportUnreadableTests(unittest.TestCase):
         self.assertEqual(rate2["invalid_reasons"], ["other_failures"])
 
     def test_export_unreadable_also_suppresses_prompts_repeated(self):
-        # The suppression clause (revision 3, extended in revision 4):
-        # "When export_unreadable, prompts_repeated is not judged either."
+        # When export_unreadable, prompts_repeated is not judged either.
         with tempfile.TemporaryDirectory() as d:
             case_dir = copy_case("ok", Path(d) / "case")
             jsonl_path = case_dir / "aiperf" / "profile_export.jsonl"
             records = [json.loads(l) for l in jsonl_lines(jsonl_path)]
             profiling = [r for r in records if r["metadata"]["benchmark_phase"] == "profiling"]
             # Would trip prompts_repeated (3 distinct ids over 4 records,
-            # warmup included per revision 4) if counting ran to
-            # completion.
+            # warmup included) if counting ran to completion.
             profiling[1]["metadata"]["conversation_id"] = profiling[0]["metadata"]["conversation_id"]
             jsonl_path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
             with jsonl_path.open("a") as f:
@@ -693,10 +732,10 @@ class ExportUnreadableTests(unittest.TestCase):
 
 
 class ReasonOrderTests(unittest.TestCase):
-    """invalid_reasons follows the contract's order regardless of the order
-    the underlying conditions are introduced in."""
+    """invalid_reasons follows REASONS_ORDER regardless of the order the
+    underlying conditions are introduced in."""
 
-    def test_several_reasons_at_once_follow_the_contracts_order(self):
+    def test_several_reasons_at_once_follow_the_fixed_order(self):
         with tempfile.TemporaryDirectory() as d:
             case_dir = copy_case("cancelled", Path(d) / "case")
             # Add an "other"-kind failure on top of the fixture's own
@@ -732,15 +771,14 @@ class ReasonOrderTests(unittest.TestCase):
         )
 
     def test_export_unreadable_and_a_count_independent_reason_also_follow_the_order(self):
-        # CONTRACT.md's export_unreadable clause (clarified): once counting
-        # stops partway through a rate, no_profiling_records and rate_not_
-        # offered are not judged for that rate -- both depend on having
-        # read the whole file. aiperf_exit_nonzero reads a separate file
-        # (exit-code) and does not depend on the jsonl at all, so pairing
-        # it with export_unreadable still proves the ordering
-        # (export_unreadable, 2nd in REASONS_ORDER, before aiperf_exit_
-        # nonzero, 3rd) without resting on a reason the new clause rules
-        # out.
+        # Once counting stops partway through a rate, no_profiling_records
+        # and rate_not_offered are not judged for that rate -- both depend
+        # on having read the whole file. aiperf_exit_nonzero reads a
+        # separate file (exit-code) and does not depend on the jsonl at
+        # all, so pairing it with export_unreadable still proves the
+        # ordering (export_unreadable, 2nd in REASONS_ORDER, before
+        # aiperf_exit_nonzero, 3rd) without resting on a reason that is
+        # itself suppressed.
         with tempfile.TemporaryDirectory() as d:
             case_dir = copy_case("ok", Path(d) / "case")
             with (case_dir / "aiperf" / "profile_export.jsonl").open("a") as f:
@@ -753,11 +791,10 @@ class ReasonOrderTests(unittest.TestCase):
         self.assertEqual(rate["invalid_reasons"], ["export_unreadable", "aiperf_exit_nonzero"])
 
     def test_export_unreadable_suppresses_no_profiling_records_and_rate_not_offered_for_that_rate(self):
-        # The clarified clause directly: with counting stopped partway
-        # through (export_unreadable) and a rate chosen so a *complete*
-        # read of only the surviving calls would have tripped rate_not_
-        # offered, invalid_reasons must still be exactly
-        # ["export_unreadable"] -- not also rate_not_offered.
+        # With counting stopped partway through (export_unreadable) and a
+        # rate chosen so a *complete* read of only the surviving calls
+        # would have tripped rate_not_offered, invalid_reasons must still
+        # be exactly ["export_unreadable"] -- not also rate_not_offered.
         with tempfile.TemporaryDirectory() as d:
             case_dir = copy_case("ok", Path(d) / "case")
             with (case_dir / "aiperf" / "profile_export.jsonl").open("a") as f:
@@ -769,14 +806,11 @@ class ReasonOrderTests(unittest.TestCase):
         self.assertEqual(rate["invalid_reasons"], ["export_unreadable"])
 
     def test_prompts_repeated_and_short_output_also_follow_the_order(self):
-        # Revision 3's full order: ..., no_profiling_records, rate_not_
-        # offered, prompts_repeated, no_successful_call, cancelled_calls,
-        # other_failures, short_output. Start from "cancelled"
-        # (already trips cancelled_calls), add a repeated conversation_id
-        # (prompts_repeated) and shrink one successful call's usage_
-        # completion_tokens (short_output, per the Revision 5
-        # clarification -- output_sequence_length is no longer read for
-        # this); expect all three in REASONS_ORDER's order.
+        # Start from "cancelled" (already trips cancelled_calls), add a
+        # repeated conversation_id (prompts_repeated) and shrink one
+        # successful call's usage_completion_tokens (short_output, which
+        # reads usage_completion_tokens, not output_sequence_length);
+        # expect all three in REASONS_ORDER's order.
         with tempfile.TemporaryDirectory() as d:
             case_dir = copy_case("cancelled", Path(d) / "case")
             jsonl_path = case_dir / "aiperf" / "profile_export.jsonl"
@@ -800,11 +834,8 @@ class ReasonOrderTests(unittest.TestCase):
 
 class CliNoRateDirectoryTests(unittest.TestCase):
     def test_exit_1_and_the_output_file_is_not_written_when_no_rate_directory_exists(self):
-        # CONTRACT.md: "stdout and exit codes as revision 1 (1 without
-        # writing FILE when no rate dir exists)" -- revision 2 makes the
-        # revision-1 tie between exit 0 and "written" explicit; this also
-        # matches today's postprocess.py, which returns 1 before ever
-        # opening --output.
+        # postprocess.main returns 1 before ever opening --output when
+        # none of the rate directories exists.
         with tempfile.TemporaryDirectory() as d:
             missing = Path(d) / "no-such-rate-dir"
             out = Path(d) / "postprocess.json"

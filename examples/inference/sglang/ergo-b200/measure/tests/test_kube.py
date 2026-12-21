@@ -1,15 +1,12 @@
 """kube.py: `kubectl(*args, sleep=time.sleep)` and `flag(args, name,
-default=None)`, shared by snapshot.py and verify_transport.py. Only those
-two. Contract: CONTRACT.md, section "Interface" and `snapshot.py` ("Files
-in measure/ after this PR": kube.py), and "## Revision 3", section
-"kube.py" (a 300 s timeout, `TimeoutExpired` retried like a failure, a
-synthesized `CalledProcessError` on exhaustion, stderr written before
-raising).
+default=None)`, shared by snapshot.py and verify_transport.py. Only
+those two. See README.md's `kube.py` row: a 300 s timeout, a failed
+call retried after 2, 4 and 8 s, a `TimeoutExpired` retried like a
+failure, a synthesized `CalledProcessError` on exhaustion, stderr
+written before raising.
 
-Revision 1 had a copy of the retry test under both test_snapshot.py and
-test_verify_transport.py, testing each module's own `kubectl`; revision 2
-moves the one real implementation into kube.py, so the retry behaviour is
-tested once here, against `kube.kubectl` directly.
+The retry behaviour is tested once here, against `kube.kubectl`
+directly, rather than once per module that shares it.
 """
 from __future__ import annotations
 
@@ -63,12 +60,11 @@ class KubectlRetryTests(unittest.TestCase):
         self.assertTrue(kwargs.get("check"))
         self.assertTrue(kwargs.get("text"))
         self.assertTrue(kwargs.get("capture_output"))
-        # Revision 3: "subprocess.run gets timeout=300."
         self.assertEqual(kwargs.get("timeout"), 300)
 
     def test_the_last_failures_stderr_is_written_to_this_processs_stderr_before_raising(self):
-        # Revision 3: "When the last retry fails, kubectl's stderr is
-        # written to this process's stderr before raising."
+        # When the last retry fails, kubectl's stderr is written to this
+        # process's stderr before raising.
         error = subprocess.CalledProcessError(1, ["kubectl", "get", "pods"], stderr="boom from kubectl")
         captured = io.StringIO()
         with patch("subprocess.run", side_effect=error):
@@ -90,8 +86,8 @@ class KubectlRetryTests(unittest.TestCase):
 
 
 class TimeoutRetryTests(unittest.TestCase):
-    """Revision 3: "a subprocess.TimeoutExpired is retried like a failure,
-    and after the last retry raised as subprocess.CalledProcessError
+    """A subprocess.TimeoutExpired is retried like a failure, and after
+    the last retry raised as subprocess.CalledProcessError
     (returncode=-1, cmd=..., stderr='timed out after 300 s')."""
 
     def test_a_persistently_timing_out_call_is_retried_and_finally_raises_a_synthesized_error(self):

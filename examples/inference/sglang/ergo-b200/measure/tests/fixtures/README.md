@@ -2,7 +2,7 @@
 
 ## AIPerf fixtures
 
-Each directory under `aiperf/` is laid out as `aiperf-job.yaml` writes one rate: `aiperf/profile_export.jsonl`, `aiperf/profile_export_aiperf.json`, `aiperf.log` and `exit-code`. The records were written by AIPerf 0.15.0 against the pd layout of this example with the router's `--stream-idle-timeout-secs` set to 5, so the tests read them with an idle timeout of 5 seconds.
+Each directory under `aiperf/` is laid out as `aiperf-job.yaml` writes one rate: `aiperf/profile_export.jsonl`, `aiperf/profile_export_aiperf.json` and `exit-code`. The records were written by AIPerf 0.15.0 against the pd layout of this example with the router's `--stream-idle-timeout-secs` set to 5, so the tests read them with an idle timeout of 5 seconds.
 
 | Directory | Profiling records | Expected |
 |---|---|---|

@@ -1,4 +1,5 @@
 """The kubectl call and the argv lookup that snapshot.py and verify_transport.py share."""
+import os
 import subprocess
 import sys
 import time
@@ -7,10 +8,17 @@ RETRY_WAITS_S = (2, 4, 8)
 TIMEOUT_S = 300
 
 
+def retry_waits_s():
+    """RETRY_WAITS_S, or KUBE_RETRY_WAITS_S's comma-separated seconds when set: lets a test that
+    runs kubectl() in a subprocess (so it cannot monkeypatch sleep=) skip the real waits instead."""
+    override = os.environ.get("KUBE_RETRY_WAITS_S")
+    return tuple(float(w) for w in override.split(",")) if override else RETRY_WAITS_S
+
+
 def kubectl(*args, sleep=time.sleep):
-    """kubectl's stdout; a failed or stalled call is made again after each wait of RETRY_WAITS_S."""
+    """kubectl's stdout; a failed or stalled call is made again after each wait of retry_waits_s()."""
     cmd = ["kubectl", *args]
-    for wait in (*RETRY_WAITS_S, None):
+    for wait in (*retry_waits_s(), None):
         try:
             return subprocess.run(cmd, check=True, text=True, capture_output=True, timeout=TIMEOUT_S).stdout
         except subprocess.TimeoutExpired:

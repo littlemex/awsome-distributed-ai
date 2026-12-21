@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Read the running layout once before a measurement and once after.
 
-`take` reads every engine pod and router pod, the nodes the engines run on and the router
-Deployment, and prints the layout and the two router settings the measurement depends on: how long
-the router waits for an upstream chunk before it ends a stream, and how long its circuit breaker
-stays open. It also records the endpoints the serving engines export their spans to. `compare`
+`take` reads every engine pod and router pod and the router Deployment, and prints the layout and
+the two router settings the measurement depends on: how long the router waits for an upstream chunk
+before it ends a stream, and how long its circuit breaker stays open. It also records the endpoints
+the serving engines export their spans to. `compare`
 reports any engine or router pod that was serving before and was replaced, restarted, disappeared,
 or is no longer running, ready or kept; any pod that started serving between the two snapshots;
 and a change of the router's arguments or image. `take` also reads, through the API server's pod
@@ -36,18 +36,6 @@ def router_settings(deployment):
             "stream_idle_timeout_s": int(flag(args, "--stream-idle-timeout-secs", DEFAULT_STREAM_IDLE_TIMEOUT_S)),
             "cb_disabled": "--disable-circuit-breaker" in args,
             "cb_cool_down_s": int(flag(args, "--cb-cool-down-secs", DEFAULT_CB_COOL_DOWN_S)), "defaulted": defaulted}
-
-
-def node_regions(names):
-    """Region of each node, best effort: (regions, error message or None)."""
-    if not names:
-        return {}, None
-    try:
-        doc = json.loads(kubectl("get", "node", *names, "-o", "json"))
-    except (subprocess.CalledProcessError, ValueError) as exc:
-        return {}, str(exc)
-    items = doc["items"] if doc.get("kind") == "List" else [doc]
-    return {n["metadata"]["name"]: (n["metadata"].get("labels") or {}).get("topology.kubernetes.io/region") for n in items}, None
 
 
 def trace_endpoint(p):
@@ -121,15 +109,13 @@ def take(namespace, pod_selector, router_selector, any_roles=False):
     for name, p in pods.items():
         if p["role"] and serving(p):
             p["served"], p["served_error"] = served_requests(namespace, name, p["http_port"])
-    nodes, node_error = node_regions(sorted({p["node"] for p in pods.values() if p["node"]}))
     return {"taken_at": datetime.datetime.now(datetime.timezone.utc).isoformat(), "namespace": namespace,
             "layout": LAYOUTS.get(roles), "roles": sorted(roles),
             "engines": {r: sum(1 for p in pods.values() if p["role"] == r and serving(p)) for r in sorted(roles)},
             # The distinct trace endpoints of the serving engines, "" for one that exports none: [""]
             # when 3.deploy.sh ran with TRACE=off, one endpoint with TRACE=on.
             "trace_endpoints": sorted({p["trace_endpoint"] for p in pods.values() if serving(p)}),
-            "pods": pods, "router_pods": router_pods,
-            "nodes": nodes, "node_error": node_error, "router": router_settings(routers[0])}
+            "pods": pods, "router_pods": router_pods, "router": router_settings(routers[0])}
 
 
 def compare_pods(before, after):

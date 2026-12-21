@@ -1,7 +1,7 @@
 """verdict.py: the only place a verdict is decided, from postprocess.json,
 snapshot-compare.json, (PD) verify-transport.json and the per-rate exit
-codes already folded into postprocess.json. Contract: CONTRACT.md,
-section "verdict.py" (revision 2).
+codes already folded into postprocess.json. See README.md's "How a run
+is decided".
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from pathlib import Path
 
 import verdict
 
-from _support import run_main
+from tests._support import run_main
 
 REQUIRED_RATE_KEYS = {"invalid", "invalid_reasons", "failures", "cancelled", "calls", "load_warnings", "load_stall_max_ms"}
 
@@ -98,14 +98,14 @@ class ModeFieldTests(VerdictHarness):
 
 
 class ReasonOrderTests(VerdictHarness):
-    """Every applicable reason appears, in the contract's order: job_not_done,
+    """Every applicable reason appears, in a fixed order: job_not_done,
     postprocess_missing, invalid_rate:<R> (file order), failed_calls:<R>
     (smoke only), snapshot_compare_missing, snapshot_changed, then (PD)
     transport_missing or transport_status:<STATUS>. Run in "full" mode
     unless a test is specifically about failed_calls, so failed_calls never
     appears here and the order of the rest is unaffected by the new flag."""
 
-    def test_several_reasons_at_once_appear_in_the_contracts_order(self):
+    def test_several_reasons_at_once_appear_in_the_fixed_order(self):
         postprocess = self.write("postprocess.json", postprocess_doc([
             ("0.5", rate_record(invalid=True, invalid_reasons=["no_successful_call"])),
             ("1", rate_record(invalid=True, invalid_reasons=["cancelled_calls"])),
@@ -146,9 +146,9 @@ class FailedCallsSmokeOnlyTests(VerdictHarness):
 
     def test_a_rate_with_failures_but_not_marked_invalid_triggers_failed_calls_in_smoke_mode(self):
         # http_503_no_workers and router_stream_idle_timeout do not, by
-        # themselves, make postprocess.py mark a rate invalid (CONTRACT.md's
-        # invalid-rate list has no such condition) -- smoke mode's
-        # failed_calls reason exists precisely to still flag this.
+        # themselves, make postprocess.py mark a rate invalid (README.md's
+        # "A rate is invalid when" list has no such condition) -- smoke
+        # mode's failed_calls reason exists precisely to still flag this.
         rate = rate_record(invalid=False, extra={"failures": {"router_stream_idle_timeout": 0, "http_503_no_workers": 2, "other": 0}})
         postprocess = self.write("postprocess.json", postprocess_doc([("1", rate)]))
         compare = self.write("snapshot-compare.json", compare_doc(ok=True))
@@ -181,10 +181,10 @@ class FailedCallsSmokeOnlyTests(VerdictHarness):
         self.assertEqual(doc["reasons"], [])
 
     def test_failed_calls_entries_are_grouped_after_all_invalid_rate_entries_in_file_order(self):
-        # Ambiguity (flagged in the report): CONTRACT.md's reasons list
-        # reads as code-family buckets in order (all invalid_rate entries,
-        # in file order, then all failed_calls entries, in file order) --
-        # not interleaved per rate. Rate A is both invalid and has
+        # The reasons list is grouped as code-family buckets in order
+        # (all invalid_rate entries, in file order, then all
+        # failed_calls entries, in file order) -- not interleaved per
+        # rate. Rate A is both invalid and has
         # failures; rate B has failures but is not invalid; rate C is
         # invalid with no failures/cancellations at all.
         rate_a = rate_record(invalid=True, invalid_reasons=["other_failures"], extra={"failures": {"router_stream_idle_timeout": 0, "http_503_no_workers": 0, "other": 1}})
@@ -263,10 +263,8 @@ class PdRequiresVerifyFileTests(VerdictHarness):
         self.assertEqual(doc["transport_status"], "VALIDATED")
 
     def test_pd_with_a_validated_selectors_only_transport_file_now_fails(self):
-        # Revision 2: "VALIDATED-SELECTORS-ONLY is no longer a pass." This
-        # inverts the revision-1 expectation (it used to pass) -- a
-        # verdict.py still carrying the old revision-1 pass set must fail
-        # this test.
+        # VALIDATED-SELECTORS-ONLY is not a pass -- a verdict.py whose
+        # pass set still includes it must fail this test.
         postprocess, compare = self._good_postprocess_and_compare()
         transport = self.write("verify-transport.json", transport_doc("VALIDATED-SELECTORS-ONLY"))
         status, _stdout, doc = self.run_verdict("pd", job_done=1, postprocess=postprocess, snapshot_compare=compare, verify_transport=transport)
@@ -289,8 +287,8 @@ class AggIgnoresTransportTests(VerdictHarness):
         self.assertNotIn("transport_missing", doc["reasons"])
 
     def test_agg_still_passes_even_if_a_verify_transport_file_with_a_bad_status_is_handed_to_it(self):
-        # The contract scopes the transport FAIL conditions to PD only. For
-        # agg this must never fire, even if a (irrelevant) transport file
+        # The transport FAIL conditions are scoped to PD only. For agg
+        # this must never fire, even if a (irrelevant) transport file
         # happens to be given.
         postprocess = self.write("postprocess.json", postprocess_doc([("1", rate_record(invalid=False))]))
         compare = self.write("snapshot-compare.json", compare_doc(ok=True))
@@ -327,7 +325,7 @@ class RatesProjectionTests(VerdictHarness):
     postprocess.json's richer per-rate record (ttft_ms, worst_itl_ms,
     aiperf_version, ...) is not leaked through unfiltered."""
 
-    def test_only_the_contracted_fields_are_echoed_per_rate(self):
+    def test_only_the_documented_fields_are_echoed_per_rate(self):
         rich = rate_record(invalid=False, extra={"aiperf_version": "0.15.0", "ttft_ms": {"p50": 12, "p99": 40},
                                                    "worst_itl_ms": {"p50": 1, "p99": 2, "max": 3},
                                                    "load_warnings": ["a", "b"], "load_stall_max_ms": 26.27})
@@ -362,19 +360,22 @@ class TraceJoinTests(VerdictHarness):
     """When a serving engine of snapshot-before.json has a trace endpoint, every successful call
     must have a span from each serving role, each from a pod that was serving that role."""
 
-    def run_traced(self, rids=JOINED, before=None, trace=..., calls=None, succeeded=2, served=SERVED_PD):
+    def run_traced(self, rids=JOINED, before=None, trace=..., calls=None, succeeded=2, served=SERVED_PD,
+                   layout="pd", include_transport=True):
         postprocess = self.write("postprocess.json", postprocess_doc([("1", rate_record(invalid=False, extra={"succeeded": succeeded}))]))
         compare = self.write("snapshot-compare.json", compare_doc(ok=True, served=served))
-        transport = self.write("verify-transport.json", transport_doc("VALIDATED"))
         before_path = self.write("snapshot-before.json", before if before is not None else snapshot_before())
         argv_extra = ["--snapshot-before", str(before_path)]
         if trace is ...:
             trace = trace_doc(rids, calls)
         trace_path = self.write("trace.json", trace) if trace is not None else self.dir / "no-trace.json"
         argv_extra += ["--trace", str(trace_path)]
+        if include_transport:
+            transport = self.write("verify-transport.json", transport_doc("VALIDATED"))
+            argv_extra += ["--verify-transport", str(transport)]
         output = self.dir / "verdict.json"
-        argv = ["--layout", "pd", "--mode", "smoke", "--job-done", "1", "--postprocess", str(postprocess),
-                "--snapshot-compare", str(compare), "--verify-transport", str(transport), "--output", str(output)] + argv_extra
+        argv = ["--layout", layout, "--mode", "smoke", "--job-done", "1", "--postprocess", str(postprocess),
+                "--snapshot-compare", str(compare), "--output", str(output)] + argv_extra
         status, _stdout, _stderr = run_main(verdict.main, argv)
         return status, json.loads(output.read_text())
 
@@ -476,15 +477,15 @@ class TraceJoinTests(VerdictHarness):
         self.assertIn("trace_pod_mismatch", doc["reasons"])
 
     def test_agg_needs_only_the_agg_role(self):
+        # agg, with no transport file at all: an agg run must not require
+        # one, so a wrongly PD-shaped check here would show up as a
+        # transport_missing reason rather than a pass.
         before = snapshot_before(pods=(("agg-0", "agg"),))
         rids = {"a": [["sglang-agg", "agg-0"]], "b": [["sglang-agg", "agg-0"]]}
-        status, doc = self.run_traced(rids, before=before, served=served_doc({"agg-0": ("agg", 2)}))
+        status, doc = self.run_traced(rids, before=before, served=served_doc({"agg-0": ("agg", 2)}),
+                                       layout="agg", include_transport=False)
         self.assertEqual(status, 0, doc["reasons"])
         self.assertEqual(doc["trace"]["roles"], ["agg"])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ServedCheckTests(VerdictHarness):
@@ -541,3 +542,7 @@ class ServedCheckTests(VerdictHarness):
     def test_a_negative_difference_is_idle(self):
         status, doc = self.run_served(served_doc({"prefill-0": ("prefill", -3), "decode-0": ("decode", 2)}))
         self.assertIn("engine_idle", doc["reasons"])
+
+
+if __name__ == "__main__":
+    unittest.main()

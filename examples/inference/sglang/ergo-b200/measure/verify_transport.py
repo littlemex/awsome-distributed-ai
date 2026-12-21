@@ -39,14 +39,6 @@ env=dict(x.split('=',1) for x in pathlib.Path('/proc/1/environ').read_text().str
 keep=('FI_PROVIDER','FI_EFA_USE_DEVICE_RDMA','FI_EFA_ENABLE_SHM_TRANSFER','SGLANG_DISAGGREGATION_NIXL_BACKEND','CUDA_VISIBLE_DEVICES')
 print(json.dumps(dict(args=args,env={k:v for k,v in env.items() if k in keep})))"""
 
-INSTALLED = """import importlib.metadata as m,json
-v={}
-for n in ('sglang','nixl','nixl-cu13','nixl-cu12'):
-    try: v[n]=m.version(n)
-    except m.PackageNotFoundError: pass
-print(json.dumps(v))"""
-
-
 def pods(namespace, selector):
     return json.loads(kubectl("-n", namespace, "get", "pods", "-l", selector, "-o", "json"))["items"]
 
@@ -101,13 +93,12 @@ def counters(namespace, reader_pods):
 
 def baseline(namespace, selector, counter_selector):
     engines = serving_engines(namespace, selector)
-    roles, nodes, versions, launches = {}, {}, {}, {}
+    roles, nodes, launches = {}, {}, {}
     for pod in engines:
         name = pod["metadata"]["name"]
         launches[name] = exec_json(namespace, name, ENGINE_CONTAINER, PROC_PLAN)
         roles[name] = launch_role(name, launches[name])
         nodes[name] = pod["spec"]["nodeName"]
-        versions[name] = exec_json(namespace, name, ENGINE_CONTAINER, INSTALLED)
     if set(roles.values()) != {"prefill", "decode"}:
         raise SystemExit(f"verify_transport.py: roles {sorted(set(roles.values()))} of {selector} are not [decode, prefill]")
     readers = {p["spec"]["nodeName"]: p["metadata"]["name"] for p in running_readers(namespace, counter_selector)}
@@ -120,7 +111,7 @@ def baseline(namespace, selector, counter_selector):
         if not any(key.endswith(RDMA_KEYS) for key in before[pod]):
             raise SystemExit(f"verify_transport.py: the counter reader on {node} sees no EFA RDMA byte counter")
     return {"selector": selector, "counter_selector": counter_selector, "namespace": namespace, "roles": roles,
-            "nodes": nodes, "versions": versions, "launches": launches, "placement": placement(roles, nodes),
+            "nodes": nodes, "launches": launches, "placement": placement(roles, nodes),
             "efa_shm_transfer_disabled": all(p["env"].get("FI_EFA_ENABLE_SHM_TRANSFER") == "0" for p in launches.values()),
             "counter_pods": counter_pods, "prefill_nodes": sorted({nodes[p] for p, r in roles.items() if r == "prefill"}),
             "before_bytes": before}

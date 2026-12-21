@@ -1,14 +1,12 @@
-"""tests/test_measure_script.py (Revision 5, new): integration tests for
-4.measure.sh under bash, with a stub `kubectl`, `envsubst` and `sleep` on
-PATH and the real python3 -- so the real snapshot.py / verify_transport.py
-/ postprocess.py / verdict.py in measure/ run for real here, and
-themselves go through the stub kubectl via kube.py. Contract: CONTRACT.md,
-"### tests/test_measure_script.py (new)" under "## Revision 5", the
-"### 4.measure.sh" clauses of the original contract and Revisions 3 and 4
-that this script's behaviour rests on, and Revision 6's "### 4.measure.sh"
-clause (lock_id now includes a timestamp, the trap reads the lock's holder
-with `--ignore-not-found` and handles an unreadable read, and the DONE
-wait counts consecutive unanswered Job-existence polls).
+"""tests/test_measure_script.py: integration tests for 4.measure.sh under
+bash, with a stub `kubectl`, `envsubst` and `sleep` on PATH and the real
+python3 -- so the real snapshot.py / verify_transport.py / postprocess.py
+/ verdict.py in measure/ run for real here, and themselves go through the
+stub kubectl via kube.py. Covers the run lock (its id includes a
+timestamp; the trap that tears it down reads the holder with
+`--ignore-not-found` and handles an unreadable read), the run timeout
+floor, and the DONE wait, which counts consecutive unanswered
+Job-existence polls.
 
 "The script lives at ../4.measure.sh relative to measure/": these tests
 locate both the script and measure/ from this file's own path, so they do
@@ -23,9 +21,10 @@ built from the pod/deployment/node JSON shapes already established in
 _support.py. `envsubst` does the same restricted substitution the real
 tool does: only the `${NAME}` placeholders named in its first argument are
 replaced from the environment; anything else is left untouched. Neither
-stub ever reads real stdin outside the one call that is genuinely fed by
+stub ever reads real stdin outside the calls that are genuinely fed by
 an internal pipe in the script (the lock manifest into `kubectl create -f
--`), so no call can hang waiting for input that never arrives.
+-`, and the Job or counter reader manifest into `kubectl apply -f -`), so
+no call can hang waiting for input that never arrives.
 """
 from __future__ import annotations
 
@@ -38,7 +37,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from _support import deployment, deployments_list, node_obj, pod, pods_list
+from tests._support import deployment, deployments_list, node_obj, pod, pods_list
 
 TESTS_DIR = Path(__file__).resolve().parent
 MEASURE_DIR = TESTS_DIR.parent          # .../measure
@@ -50,6 +49,13 @@ REQUIRED_ENV = {
     "MODEL_NAME": "stub-model",
     "SERVED_MODEL_NAME": "stub-model",
 }
+
+# The only variables the subprocess inherits from this process's own
+# environment; everything else (MEASURE_*, RUN_NAME, RESULTS_DIR, TRACE,
+# ...) comes only from REQUIRED_ENV, the dict below and run_script's own
+# MEASURE_RATES/MEASURE_DURATION_S/MEASURE_TIMEOUT_S/extra_env, so a
+# result never depends on what the caller's shell happens to export.
+INHERITED_ENV = ("PATH", "HOME", "LANG")
 
 ENGINE_PODS = pods_list(
     pod("engine-0", "uid-engine-0", node="node-1", role="agg", phase="Running",
@@ -65,8 +71,8 @@ ROUTER_PODS = pods_list(
 ROUTER_DEPLOYMENT = deployments_list(deployment("ergo-b200-router", args=[], image="router:stub"))
 NODE = node_obj("node-1", region="us-east-1")  # kubectl returns a bare Node for a single name
 
-# A PD-shaped layout (role set {"prefill", "decode"}), for the Revision 6
-# "dies after the EFA counter DaemonSet was applied" scenario. The counter
+# A PD-shaped layout (role set {"prefill", "decode"}), for the "dies
+# after the EFA counter DaemonSet was applied" scenario. The counter
 # reader pod exists (so verify_transport.py's baseline gets as far as
 # reading it) but the stub kubectl's `exec` always fails (see "13." below),
 # so the counter read -- and so baseline -- fails deterministically,
@@ -259,7 +265,11 @@ def main():
         return 0
 
     # 9. Applying the Job (or, on a PD layout, the counter reader DaemonSet).
+    # Both are piped in through `-f -`; read the manifest as the real kubectl does, or the writer
+    # on the other side of the pipe can die of a broken pipe depending on timing.
     if "apply" in rest:
+        if "-" in rest:
+            sys.stdin.read()
         return 0
 
     # 10. Cleanup deletes (Job, DaemonSet) -- always tolerated.
@@ -374,7 +384,7 @@ class MeasureScriptHarness(unittest.TestCase):
         self.pd_engine_pods_file = str(fixtures / "pd-engine-pods.json")
         self.counter_pods_file = str(fixtures / "counter-pods.json")
 
-        self.env = dict(os.environ)
+        self.env = {k: os.environ[k] for k in INHERITED_ENV if k in os.environ}
         self.env["PATH"] = f"{bindir}:{self.env.get('PATH', '')}"
         self.env.update(REQUIRED_ENV)
         self.env.update({
@@ -415,10 +425,10 @@ class MeasureScriptHarness(unittest.TestCase):
 
 
 class EmptyRateListTests(MeasureScriptHarness):
-    """CONTRACT.md: "A rate list with no item (any whitespace) is refused."
-    -- and, before that, the original contract's "Input or harness errors
-    exit 2". No kubectl call happens at all here (NAMESPACE is preset), so
-    this also proves the refusal happens before any cluster access."""
+    """A rate list with no item (any whitespace) is refused, and input
+    errors like this one exit 2. No kubectl call happens at all here
+    (NAMESPACE is preset), so this also proves the refusal happens before
+    any cluster access."""
 
     def test_a_whitespace_only_rate_list_is_refused_before_any_kubectl_call(self):
         result = self.run_script(rates="   ")
@@ -428,11 +438,10 @@ class EmptyRateListTests(MeasureScriptHarness):
 
 
 class TimeoutBelowFloorTests(MeasureScriptHarness):
-    """CONTRACT.md (Revision 4): "the timeout floor is rates x (duration +
-    idle + 60 + breaker) + ROUTER_WAIT_S + 300" plus Revision 3's added
-    "+120 per rate for AIPerf's start, dataset, warmup and export" (the
-    final floor in 4.measure.sh): rates x (duration + idle + 60 + breaker
-    + 120) + ROUTER_WAIT_S + 300. With defaults (idle=180, breaker=30,
+    """4.measure.sh refuses a MEASURE_TIMEOUT_S below the floor it
+    computes: rates x (duration + idle + 60 + breaker + 120) +
+    ROUTER_WAIT_S + 300, the 120 being AIPerf's own start, dataset, warmup
+    and export time per rate. With defaults (idle=180, breaker=30,
     ROUTER_WAIT_S=600) and 1 rate for 30 s, the floor is 1*(30+180+60+30+
     120)+600+300 = 1320 s."""
 
@@ -456,9 +465,9 @@ class TimeoutBelowFloorTests(MeasureScriptHarness):
 
 
 class LockHeldByAnotherRunTests(MeasureScriptHarness):
-    """CONTRACT.md (Revision 4): "AlreadyExists refuses with how to clear
-    it" and the original contract's lock_manifest/die wording: the message
-    names the existing holder and started time and the delete command."""
+    """An AlreadyExists on the run lock's creation is refused, and the
+    message names the existing holder and started time and the delete
+    command needed to clear it."""
 
     def test_an_existing_lock_is_refused_naming_the_holder_and_the_delete_command(self):
         result = self.run_script(extra_env={
@@ -492,10 +501,10 @@ class LockHeldByAnotherRunTests(MeasureScriptHarness):
 
 
 class LockCreateForbiddenTests(MeasureScriptHarness):
-    """CONTRACT.md: "any other error is exit 2 with kubectl's message" --
-    distinct from the AlreadyExists case, this is some other create
-    failure (e.g. an RBAC denial), and the die message must carry kubectl's
-    own text, not a holder/started guess."""
+    """Any other error creating the run lock is exit 2 with kubectl's own
+    message -- distinct from the AlreadyExists case, this is some other
+    create failure (e.g. an RBAC denial), and the die message must carry
+    kubectl's own text, not a holder/started guess."""
 
     def test_a_non_already_exists_create_failure_is_refused_with_kubectls_own_message(self):
         result = self.run_script(extra_env={"LOCK_CREATE_MODE": "forbidden"})
@@ -506,9 +515,9 @@ class LockCreateForbiddenTests(MeasureScriptHarness):
 
 
 class JobAbortTests(MeasureScriptHarness):
-    """CONTRACT.md (Revision 4): "[aiperf-job] ABORT in the Job log is exit
-    2 with the Job's reason, no verdict." The reason text must survive
-    into the die message verbatim."""
+    """`[aiperf-job] ABORT` in the Job log is exit 2 with the Job's
+    reason, no verdict. The reason text must survive into the die message
+    verbatim."""
 
     def test_an_abort_line_in_the_job_log_is_refused_with_its_reason(self):
         result = self.run_script(extra_env={
@@ -553,10 +562,9 @@ class CopyFailureTests(MeasureScriptHarness):
 
 
 class LockTrapTests(MeasureScriptHarness):
-    """CONTRACT.md (Revision 4): "the trap deletes it only if this run
-    created it" (generalised by Revision 3's cleanup clause: "only while
-    the lock's holder is this run; when ... the holder is another run, it
-    prints a line saying so"). Both runs below fail for the same unrelated
+    """The exit trap deletes the run lock only while its holder is this
+    run; when the holder is another run instead, it leaves the lock alone
+    and prints a line saying so. Both runs below fail for the same unrelated
     reason (the timeout floor) after the lock was already acquired, so the
     only variable between them is whether the stored holder still matches
     this run by the time the EXIT trap checks it."""
@@ -582,15 +590,14 @@ class LockTrapTests(MeasureScriptHarness):
 
 
 class TrapSafetyNetTests(MeasureScriptHarness):
-    """CONTRACT.md (Revision 3): "Any exit without a printed verdict is
-    exit 2: the EXIT trap turns a non-zero status before the verdict into
-    2, and a verdict.txt whose last line is not {"result": ...} is exit
-    2." This is the trap's own `[ "$status" = 0 ] || [ "$verdict_printed"
-    = 1 ] || exit 2` line, distinct from every `die()`-triggered test
-    above: `die` already sets status to 2 itself, so those tests cannot
-    tell this line apart from a no-op. These two tests need a failure
-    `die()` never sees (a bare command failing under `set -e`), and a
-    verdict that prints and so must NOT be forced to 2."""
+    """Any exit without a printed verdict is exit 2: the EXIT trap's own
+    `[ "$status" = 0 ] || [ "$verdict_printed" = 1 ] || exit 2` line turns
+    a non-zero status before the verdict into 2. This is distinct from
+    every `die()`-triggered test above: `die` already sets status to 2
+    itself, so those tests cannot tell this line apart from a no-op.
+    These two tests need a failure `die()` never sees (a bare command
+    failing under `set -e`), and a verdict that prints and so must NOT be
+    forced to 2."""
 
     def test_a_bare_kubectl_failure_with_no_die_around_it_still_exits_2_with_no_verdict(self):
         # `k create configmap ergo-harness --from-file=...` has no `||`
@@ -611,19 +618,19 @@ class TrapSafetyNetTests(MeasureScriptHarness):
         # loop's own "no longer exists" branch breaks out, never calling
         # die()); with no results ever copied, postprocess.py also has no
         # rate directory to read, giving verdict.py "job_not_done" and
-        # "postprocess_missing" -- real FAIL reasons the contract names
-        # verdict.py as responsible for, not a die(). verdict.py must
-        # still print a verdict and exit 1; the trap must leave that 1
-        # alone precisely because verdict_printed was set.
+        # "postprocess_missing" -- real FAIL reasons verdict.py decides,
+        # not a die(). verdict.py must still print a verdict and exit 1;
+        # the trap must leave that 1 alone precisely because
+        # verdict_printed was set.
         result = self.run_script(rates="1", duration_s="30", extra_env={"STUB_JOB_EXISTS": "0"})
         self.assertEqual(result.returncode, 1)
         self.assertIn('{"result": "FAIL"}', result.stdout)
 
 
 class PdCounterReaderTrapTests(MeasureScriptHarness):
-    """CONTRACT.md (Revision 6): the trap's "owner = this run -> deletes
-    the DaemonSet (when applied) and the lock" clause, exercised on a PD
-    layout that dies AFTER the EFA counter DaemonSet was applied (so
+    """When this run owns the lock, the exit trap deletes the EFA counter
+    DaemonSet (when applied) along with the lock, exercised on a PD
+    layout that dies AFTER the DaemonSet was applied (so
     `reader_applied=1`), not before it. The PD engine pods and a counter-
     reader pod are wired in; the stub kubectl's `exec` always fails (see
     the stub's own "13." branch), so verify_transport.py's baseline fails
@@ -634,6 +641,11 @@ class PdCounterReaderTrapTests(MeasureScriptHarness):
         extra = {
             "STUB_ENGINE_PODS_FILE": self.pd_engine_pods_file,
             "STUB_COUNTER_PODS_FILE": self.counter_pods_file,
+            # The stub kubectl's exec always fails, so kube.kubectl() would
+            # otherwise retry with real 2s/4s/8s waits before baseline
+            # gives up; skip them (kube.py's production default is
+            # unaffected unless this variable is set).
+            "KUBE_RETRY_WAITS_S": "0,0,0",
         }
         if holder_override is not None:
             extra["STUB_LOCK_HOLDER_OVERRIDE"] = holder_override
@@ -657,11 +669,11 @@ class PdCounterReaderTrapTests(MeasureScriptHarness):
 
 
 class LockReadFailsInTrapTests(MeasureScriptHarness):
-    """CONTRACT.md (Revision 6): "unreadable (kubectl non-zero) -> prints
-    `could not read the run lock; ...` and deletes nothing." Reuses the
-    timeout-floor die() (any unrelated failure after the lock was
-    acquired works) so the only variable is whether the trap's own
-    `holder()` read can succeed."""
+    """When the exit trap's own lock read is unreadable (kubectl
+    non-zero), it prints `could not read the run lock; ...` and deletes
+    nothing. Reuses the timeout-floor die() (any unrelated failure after
+    the lock was acquired works) so the only variable is whether the
+    trap's own `holder()` read can succeed."""
 
     def test_an_unreadable_lock_in_the_trap_is_reported_and_nothing_is_deleted(self):
         result = self.run_script(rates="1", duration_s="30", timeout_s=1000, extra_env={"STUB_LOCK_GET_FAIL": "1"})
@@ -677,9 +689,9 @@ class LockReadFailsInTrapTests(MeasureScriptHarness):
 
 
 class InterruptedLockCreateTests(MeasureScriptHarness):
-    """CONTRACT.md (Revision 6): "A create that reached the API server but
-    was interrupted before it returned is released here too." The create
-    call itself fails with a non-AlreadyExists error (so the script dies
+    """A create that reached the API server but was interrupted before it
+    returned is released here too. The create call itself fails with a
+    non-AlreadyExists error (so the script dies
     on "could not create the run lock"), but the stub still records the
     holder from the create's own stdin manifest -- the script's own
     `$lock_id` -- so the later trap read finds it and recognises it as
@@ -694,14 +706,14 @@ class InterruptedLockCreateTests(MeasureScriptHarness):
 
 
 class UnansweredJobExistenceTests(MeasureScriptHarness):
-    """CONTRACT.md (Revision 6): "The DONE wait counts consecutive polls
-    where the Job's existence could not be read; at 20 it dies (exit 2)
-    with `the API server has not answered for 5 minutes; the Job <run>
-    may still be running`." The harness's stub `sleep` (on PATH for every
-    test) returns at once, so the 20 real 15 s waits the script would
-    otherwise do cost nothing here."""
+    """The DONE wait counts consecutive polls where the Job's existence
+    could not be read; at 20 it dies (exit 2) with `the API server has
+    not answered for 5 minutes; the Job <run> may still be running`. The
+    harness's stub `sleep` (on PATH for every test) returns at once, so
+    the 20 real 15 s waits the script would otherwise do cost nothing
+    here."""
 
-    def test_twenty_consecutive_unreadable_polls_is_refused_with_the_contracts_message(self):
+    def test_twenty_consecutive_unreadable_polls_is_refused_with_the_right_message(self):
         result = self.run_script(rates="1", duration_s="30", extra_env={"STUB_JOB_EXISTS_UNREADABLE": "1"})
         self.assertEqual(result.returncode, 2)
         self.assertIn("the API server has not answered for 5 minutes; the Job stub-run may still be running", result.stderr)
