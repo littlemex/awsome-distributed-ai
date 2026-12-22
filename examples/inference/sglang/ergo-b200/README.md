@@ -246,6 +246,18 @@ With `TRACE=on`, `./4.measure.sh smoke` on pd 1+1 at `TP_SIZE=8` passed with `tr
 
 With `MODELEXPRESS=on`, an engine that starts while another engine of the same model and `TP_SIZE` serves takes its weights from that engine's GPU memory over EFA, using [NVIDIA ModelExpress](https://github.com/ai-dynamo/modelexpress) 0.9.0, instead of reading them from its node's NVMe, and with them the kernel caches that engine has built, instead of tuning its kernels again. It changes how an engine starts and nothing about how it serves: the engines' command lines differ only in the three loader flags below. It is off by default.
 
+### What gets faster
+
+Measured with `python3 measure/mx_report.py "$NAMESPACE"` at commit `81e0c676` on four `p6-b200.48xlarge` nodes, agg 1 and then agg 2 at `TP_SIZE=8`:
+
+| | First engine (reads from NVMe) | Later engine (from the first over EFA) |
+|---|---|---|
+| Weights, per engine | 26.4 s from NVMe | 5.8 s, of which the RDMA transfer of 79.55 GB per GPU at 382 Gb/s per GPU took 1.7 s |
+| FlashInfer autotuning | 164 s | 50 s, with the source's autotuning results, DeepGEMM and Triton caches installed before the model loads |
+| Pod start to Ready | 5 min 11 s | 2 min 51 s |
+
+The time from NVMe depends on how much of the checkpoint the node's page cache holds. The rest of a start is the same either way: the container and NCCL start-up before the weights, and CUDA-graph capture after them. The kernel caches move little data (about 10 MiB); what they save is the tuning.
+
 ### How it works
 
 `3.deploy.sh apply` first applies [`modelexpress.yaml`](modelexpress.yaml) and waits for it: the ModelExpress server (gRPC on port 8001, image pinned by digest), which keeps an index of the engines that can serve as a source in a Redis sidecar that listens only on the pod's loopback address and keeps nothing on disk. Then it applies the engines, each with `MX_SERVER_ADDRESS=ergo-b200-modelexpress:8001`, and each engine starts SGLang with `--load-format remote_instance --remote-instance-weight-loader-backend modelexpress --modelexpress-config '{"transport": "nixl"}'`. SGLang then hands the weight loading to the ModelExpress client package, which the image carries (`./1.build-image.sh`, pinned by version and wheel hash):
@@ -277,7 +289,7 @@ The ModelExpress server and the engines' ModelExpress listeners (NIXL metadata o
 - Every engine still waits for its node's staged copy (`wait-for-weights`, step 2) and reads its `config.json` and tokenizer from it; ModelExpress replaces the read of the weights from NVMe, not the download to a node that has no copy yet.
 - One server pod keeps the index in memory. When it restarts, the engines register again after their next heartbeats are refused; until then a new engine finds no source and reads from NVMe.
 - An engine that is not Ready within 30 minutes of loading its weights does not publish itself.
-- At `TP_SIZE=4` an engine gets four of the node's GPUs and four of its EFA devices, which the GPU and EFA device plugins allocate separately; on the nodes used they were not always on the same CPU socket. ModelExpress pins each GPU to the nearest of the EFA devices the pod has. A rank whose nearest device is on the other CPU socket receives more slowly; ModelExpress logs it as `CROSS-SOCKET` when the engine starts. At `TP_SIZE=8` every GPU has its own device on its socket.
+- At `TP_SIZE=4` an engine gets four of the node's GPUs and four of its EFA devices, which the GPU and EFA device plugins allocate separately; on the nodes used they were not always on the same CPU socket. ModelExpress pins each GPU to the nearest of the EFA devices the pod has. A rank whose nearest device is on the other CPU socket receives more slowly: in pd 2+2 the slowest rank of each added engine received at 67 and 124 Gb/s, against 382 Gb/s per rank at `TP_SIZE=8`. ModelExpress logs such a rank as `CROSS-SOCKET` when the engine starts. At `TP_SIZE=8` every GPU has its own device on its socket.
 - Checked with `MOE_A2A_BACKEND=none` only.
 
 ## Memory
