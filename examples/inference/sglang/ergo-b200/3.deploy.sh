@@ -102,6 +102,15 @@ if [ -n "${NODE_NAMES:-}" ]; then
 else
     NODE_NAME_EXPR=""
 fi
+# With MODELEXPRESS=on: the one node the ModelExpress server runs on, apart
+# from NODE_NAMES so that a change of NODE_NAMES does not replace it.
+MX_SERVER_NODE=${MX_SERVER_NODE:-}
+if [ -n "$MX_SERVER_NODE" ]; then
+    [[ "$MX_SERVER_NODE" =~ ^[a-z0-9.-]+$ ]] || die "MX_SERVER_NODE must be one node name"
+    MX_SERVER_NODE_EXPR="- {key: kubernetes.io/hostname, operator: In, values: [\"$MX_SERVER_NODE\"]}"
+else
+    MX_SERVER_NODE_EXPR=""
+fi
 
 # role:replicas pairs of the layout.
 case "$LAYOUT" in
@@ -128,7 +137,7 @@ router_file=router.yaml
 # These are the values 3.deploy.sh itself owns and has checked above.
 NAMES="ENGINE_IMAGE ROUTER_IMAGE NVME_HOST_PATH INSTANCE_TYPE MODEL_NAME SERVED_MODEL_NAME
 TP_SIZE CPU_PER_ENGINE MEMORY_PER_ENGINE TOLERATIONS ROUTER_TOLERATIONS NODE_NAME_EXPR TRACE_ENDPOINT
-MX_SERVER_ADDRESS"
+MX_SERVER_ADDRESS MX_SERVER_NODE_EXPR"
 PER_ROLE="ROLE REPLICAS"
 # Written by render() below as one list item per argument, not by envsubst.
 OWN_LINES="ROUTER_LAYOUT_ARGS"
@@ -422,7 +431,13 @@ case "$action" in
         elif [ -n "$(k get deployment,service -l app=ergo-b200-tempo -o name)" ]; then
             k delete deployment,service,configmap,networkpolicy -l app=ergo-b200-tempo --ignore-not-found
         fi
+        # The engines that still run with ModelExpress keep its listeners,
+        # which authenticate no caller, until the rolling update replaces
+        # them, so its NetworkPolicies go only after that.
         if [ "$MODELEXPRESS" = off ] && [ -n "$(k get deployment,service,networkpolicy -l app=ergo-b200-modelexpress -o name)" ]; then
+            # Up to 15 minutes for each engine, replaced one at a time.
+            k rollout status deployment -l app=ergo-b200 --timeout="$((need * 15))m" \
+                || die "the engines were not all replaced within $((need * 15)) minutes (kubectl -n $NAMESPACE get pods -l app=ergo-b200); the ModelExpress server and its NetworkPolicies stay until an apply with MODELEXPRESS=off, or ./5.cleanup.sh, finds the engines replaced"
             k delete deployment,service,networkpolicy -l app=ergo-b200-modelexpress --ignore-not-found
         fi
         ;;
