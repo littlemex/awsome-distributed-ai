@@ -136,6 +136,24 @@ class MainTests(unittest.TestCase):
         self.assertEqual(calls[0], ("-n", "ns", "get", "pods", "-l", "app=ergo-b200", "-o", "json"))
         self.assertEqual(calls[1], ("-n", "ns", "logs", "a", "-c", "sglang", "--tail=-1"))
 
+    def test_pending_pod_is_not_asked_for_its_log(self):
+        pods = {"items": [{"metadata": {"name": "p", "creationTimestamp": "2026-12-22T08:00:00Z",
+                                        "labels": {"app": "ergo-b200", "component": "prefill"}},
+                           "spec": {"containers": [{"name": "sglang", "env": [{"name": "TP_SIZE", "value": "4"}]}]},
+                           "status": {"phase": "Pending"}}]}
+
+        def fake(*args, **_):
+            if "get" in args:
+                return json.dumps(pods)
+            raise AssertionError("kubectl logs called for a Pending pod")
+
+        out = io.StringIO()
+        with patched_kubectl(mx_report, fake), contextlib.redirect_stdout(out):
+            self.assertEqual(mx_report.main(["mx_report.py", "ns"]), 0)
+        row = json.loads(out.getvalue())
+        self.assertEqual((row["pod"], row["role"], row["tp_size"], row["weights"], row["start_to_ready_s"]),
+                         ("p", "prefill", "4", "none", None))
+
     def test_usage(self):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):

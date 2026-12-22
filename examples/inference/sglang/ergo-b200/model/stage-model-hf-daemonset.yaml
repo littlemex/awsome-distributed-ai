@@ -127,6 +127,8 @@ spec:
                 echo "$want" > "$dst/.staged"
               fi
               echo "Staging complete!"
+              # sleep would otherwise inherit the lock and hold it for the pod's life.
+              exec 9>&-
               exec sleep infinity
           env:
             - name: MODEL_REPO

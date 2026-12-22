@@ -27,8 +27,9 @@ Prints one JSON object per engine pod (label app=ergo-b200), oldest first:
     start_to_ready_s     seconds from the pod's start to its Ready condition,
                          from the pod's status; null while it is not Ready
 
-The times are SGLang's log timestamps, to the second. Reads nothing but the
-engines' logs.
+The times are SGLang's log timestamps, to the second. Reads the engines' logs
+and their pods' spec and status, nothing else. A Pending pod, whose sglang
+container has not started, gets a row with "weights": "none".
 """
 from __future__ import annotations
 
@@ -138,7 +139,9 @@ def main(argv: list[str]) -> int:
     pods.sort(key=lambda p: (p["metadata"]["creationTimestamp"], p["metadata"]["name"]))
     for pod in pods:
         name = pod["metadata"]["name"]
-        log = kubectl("-n", namespace, "logs", name, "-c", "sglang", "--tail=-1")
+        # kubectl logs fails for a container that has not started.
+        pending = pod.get("status", {}).get("phase") == "Pending"
+        log = "" if pending else kubectl("-n", namespace, "logs", name, "-c", "sglang", "--tail=-1")
         row = {"pod": name, "role": pod["metadata"]["labels"].get("component"), "tp_size": tp_size(pod)}
         row.update(parse(log))
         row["start_to_ready_s"] = start_to_ready_s(pod)

@@ -28,8 +28,8 @@ k delete job -l app=ergo-harness --ignore-not-found
 k delete configmap ergo-harness ergo-harness-lock --ignore-not-found
 k delete daemonset efa-counter-reader --ignore-not-found
 k delete daemonset,configmap -l app=model-stager --ignore-not-found
-k delete pod -l app=ergo-preflight --ignore-not-found
-pods='app in (ergo-b200, ergo-b200-router, ergo-b200-tempo, ergo-b200-modelexpress, ergo-harness, efa-counter-reader, model-stager, ergo-preflight)'
+k delete pod -l "app in (ergo-preflight, ergo-b200-np-check)" --ignore-not-found
+pods='app in (ergo-b200, ergo-b200-router, ergo-b200-tempo, ergo-b200-modelexpress, ergo-harness, efa-counter-reader, model-stager, ergo-preflight, ergo-b200-np-check)'
 if [ -n "$(k get pods -l "$pods" -o name)" ]; then
     k wait --for=delete pod -l "$pods" --timeout=10m
 fi

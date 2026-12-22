@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT-0
 #
 # The NVIDIA ModelExpress metadata server of a layout deployed with
-# MODELEXPRESS=on, and the two NetworkPolicies that go with it. An engine that
+# MODELEXPRESS=on, and the NetworkPolicies that go with it. An engine that
 # has loaded its weights and passed its own /health publishes, rank by rank,
 # where its weight tensors are in GPU memory; a later engine of the same model
 # and TP_SIZE asks this server for such a source and pulls the tensors from
@@ -53,12 +53,11 @@ spec:
     ports:
     - port: 8001
 ---
-# The engines: port 30000 (the API, /health, /metrics) stays open as it is with
-# MODELEXPRESS=off; every other port, among them ModelExpress's NIXL metadata
-# listener (5555 + GPU index) and worker gRPC (6555 + GPU index), the KV
-# bootstrap port 8998 and NIXL's own listeners for the KV transfer, admits only
-# the engines of this namespace. The weight and KV transfers themselves are
-# RDMA over EFA and do not pass through the pod network.
+# The engines: every port, among them ModelExpress's NIXL metadata listener
+# (5555 + GPU index) and worker gRPC (6555 + GPU index), the KV bootstrap port
+# 8998 and NIXL's own listeners for the KV transfer, admits the engines of this
+# namespace. The weight and KV transfers themselves are RDMA over EFA and do
+# not pass through the pod network.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -71,12 +70,32 @@ spec:
       app: ergo-b200
   policyTypes: ["Ingress"]
   ingress:
-  - ports:
-    - port: 30000
   - from:
     - podSelector:
         matchLabels:
           app: ergo-b200
+---
+# Port 30000 of the engines (the API, /health, /metrics) from anywhere, as with
+# MODELEXPRESS=off: the router, the kubelet's probes, the harness's reads of
+# /metrics through the API server, and a cluster's Prometheus reach it from
+# addresses no pod selector names. Policies add up, so a narrower one of your
+# own cannot take this one back: with ENGINE_API_ACCESS=own, 3.deploy.sh leaves
+# this document out and deletes it, and your own policy decides who reaches
+# port 30000.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ergo-b200-modelexpress-api
+  labels:
+    app: ergo-b200-modelexpress
+spec:
+  podSelector:
+    matchLabels:
+      app: ergo-b200
+  policyTypes: ["Ingress"]
+  ingress:
+  - ports:
+    - port: 30000
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -138,6 +157,12 @@ spec:
             command: ["redis-cli", "ping"]
           periodSeconds: 1
           failureThreshold: 30
+        # A restarted Redis is empty; the engines register again with their
+        # next heartbeats, as after a restart of the server.
+        livenessProbe:
+          exec:
+            command: ["redis-cli", "ping"]
+          periodSeconds: 10
         resources:
           requests:
             cpu: 500m
@@ -169,6 +194,11 @@ spec:
           tcpSocket:
             port: 8001
           periodSeconds: 5
+        livenessProbe:
+          tcpSocket:
+            port: 8001
+          initialDelaySeconds: 10
+          periodSeconds: 10
         resources:
           requests:
             cpu: "2"
