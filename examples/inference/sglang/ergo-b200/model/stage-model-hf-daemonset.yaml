@@ -15,6 +15,14 @@
 # written, so `kubectl rollout status daemonset/model-stager-<name>` waits for the
 # download on every node.
 #
+# With STAGE_WEIGHTS=no the stager downloads every file of the revision except
+# the `*.safetensors` weights, about 38 MB for Ergo, and writes `.config-only`
+# before the marker: enough for an engine started with MODELEXPRESS=on, which
+# takes the weights from a serving engine, and refused by an engine without it.
+# A full stage on such a node removes the marker, downloads the weights and
+# removes `.config-only`; a config-only stage on a node with the weights skips.
+# Both hold a lock on the node, so the two never write the directory at once.
+#
 # Rendered and applied by ../2.stage-model.sh, which fills every variable below
 # and creates the ConfigMap with the hash-locked requirements.txt.
 apiVersion: apps/v1
@@ -70,23 +78,30 @@ spec:
               set -euo pipefail
               dst=/nvme/models/$MODEL_NAME
               want="$MODEL_REPO@$MODEL_REVISION"
+              mkdir -p /nvme/models
+              exec 9> "/nvme/models/.$MODEL_NAME.lock"
+              flock 9
               staged=$(cat "$dst/.staged" 2>/dev/null || true)
-              if [ "$staged" = "$want" ]; then
-                echo "Already staged: $dst ($want)"
+              if [ "$staged" = "$want" ] && { [ "$STAGE_WEIGHTS" = no ] || [ ! -e "$dst/.config-only" ]; }; then
+                echo "Already staged: $dst ($want$([ ! -e "$dst/.config-only" ] || echo ', configuration files only'))"
               else
-                if [ -n "$staged" ]; then
+                if [ -n "$staged" ] && [ "$staged" != "$want" ]; then
                   echo "Replacing $dst: it holds $staged, this stager wants $want"
                   rm -rf "$dst"
                 fi
+                # Weights over a config-only copy: no engine starts until they are all there.
+                rm -f "$dst/.staged"
                 pip install --quiet --no-cache-dir --disable-pip-version-check --root-user-action=ignore \
                   --require-hashes --only-binary=:all: --target /scratch/py -r /config/requirements.txt
                 mkdir -p "$dst"
                 DST="$dst" PYTHONPATH=/scratch/py python3 - <<'PY'
-              import os, shutil, sys, time
+              import fnmatch, os, shutil, sys, time
               from huggingface_hub import HfApi, snapshot_download
               repo, rev, dst = os.environ["MODEL_REPO"], os.environ["MODEL_REVISION"], os.environ["DST"]
+              ignore = ["*.safetensors"] if os.environ["STAGE_WEIGHTS"] == "no" else []
               info = HfApi().model_info(repo, revision=rev, files_metadata=True)
-              sizes = {s.rfilename: s.size for s in info.siblings}
+              sizes = {s.rfilename: s.size for s in info.siblings
+                       if not any(fnmatch.fnmatch(s.rfilename, p) for p in ignore)}
               def size_on_disk(name):
                   path = os.path.join(dst, name)
                   return os.path.getsize(path) if os.path.isfile(path) else 0
@@ -98,13 +113,15 @@ spec:
                   sys.exit("Staging FAILED: %s has %d GiB free, %s needs %d GiB more; is the instance-store NVMe mounted there?"
                            % (os.environ["NVME_HOST_PATH"], free >> 30, repo, need >> 30))
               start = time.time()
-              snapshot_download(repo_id=repo, revision=rev, local_dir=dst, max_workers=16)
+              snapshot_download(repo_id=repo, revision=rev, local_dir=dst, max_workers=16,
+                                ignore_patterns=ignore or None)
               # Fail closed: a partial download must never get the marker.
               wrong = [n for n, s in sizes.items() if size_on_disk(n) != s]
               if wrong:
                   sys.exit("Staging FAILED: %d of %d files missing or of the wrong size, first %s" % (len(wrong), len(sizes), wrong[0]))
               print("Staged %d files, %d GiB, in %d s" % (len(sizes), sum(sizes.values()) >> 30, time.time() - start))
               PY
+                if [ "$STAGE_WEIGHTS" = no ]; then touch "$dst/.config-only"; else rm -f "$dst/.config-only"; fi
                 # The engines and the measurement Job read the files as uid 1000.
                 chmod -R a+rX "$dst"
                 echo "$want" > "$dst/.staged"
@@ -120,6 +137,8 @@ spec:
               value: "${MODEL_NAME}"
             - name: NVME_HOST_PATH
               value: "${NVME_HOST_PATH}"
+            - name: STAGE_WEIGHTS
+              value: "${STAGE_WEIGHTS}"
             - name: HOME
               value: /scratch
             - name: TMPDIR
@@ -135,7 +154,7 @@ spec:
               value: "0"
           readinessProbe:
             exec:
-              command: ["/bin/sh", "-c", "[ \"$(cat /nvme/models/${MODEL_NAME}/.staged)\" = \"${MODEL_REPO}@${MODEL_REVISION}\" ]"]
+              command: ["/bin/sh", "-c", "[ \"$(cat /nvme/models/${MODEL_NAME}/.staged)\" = \"${MODEL_REPO}@${MODEL_REVISION}\" ] && { [ ${STAGE_WEIGHTS} = no ] || [ ! -e /nvme/models/${MODEL_NAME}/.config-only ]; }"]
             periodSeconds: 10
           volumeMounts:
             - name: nvme

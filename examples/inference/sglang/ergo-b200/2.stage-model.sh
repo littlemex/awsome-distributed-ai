@@ -21,6 +21,10 @@
 #                    NoSchedule taint), for GPU nodes with more taints
 #   NODE_NAMES       comma-separated node names to stage on (default every node
 #                    of INSTANCE_TYPE), for clusters shared with other workloads
+#   STAGE_WEIGHTS    yes (default) or no: with no, every file but the
+#                    *.safetensors weights, for nodes whose engines run with
+#                    MODELEXPRESS=on beside a serving engine; its DaemonSet is
+#                    model-stager-<name>-config, so it runs beside a full one
 #
 # Example:
 #   ./2.stage-model.sh Ergo p6-b200.48xlarge
@@ -48,6 +52,8 @@ export MODEL_REVISION="${MODEL_REVISION:-6c3135eb42c8ef2ae46eb693e1a503f57432ff2
 for v in MODEL_NAME INSTANCE_TYPE NVME_HOST_PATH MODEL_REPO; do
     [[ "${!v}" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "$v has characters outside [A-Za-z0-9._/-]" >&2; exit 1; }
 done
+export STAGE_WEIGHTS="${STAGE_WEIGHTS:-yes}"
+case "$STAGE_WEIGHTS" in yes|no) ;; *) echo "STAGE_WEIGHTS must be yes or no" >&2; exit 1 ;; esac
 default_tolerations='[{key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}]'
 export TOLERATIONS="${TOLERATIONS:-$default_tolerations}"
 [[ "$TOLERATIONS" == \[*\] ]] || { echo "TOLERATIONS must be a YAML flow list, [...]" >&2; exit 1; }
@@ -59,6 +65,7 @@ else
 fi
 # DaemonSet names are DNS labels: lowercase, dots and underscores to dashes.
 MODEL_STAGER_SUFFIX="$(echo "${MODEL_NAME}" | tr '[:upper:]._' '[:lower:]--' | cut -c1-40)"
+[ "$STAGE_WEIGHTS" = yes ] || MODEL_STAGER_SUFFIX="${MODEL_STAGER_SUFFIX}-config"
 export MODEL_STAGER_SUFFIX
 
 if [[ "${INSTANCE_TYPE}" == ml.* ]]; then
@@ -70,13 +77,14 @@ fi
 echo "==> Staging ${MODEL_REPO}@${MODEL_REVISION}"
 echo "    nodes:  ${INSTANCE_TYPE} / ${INSTANCE_TYPE_ALT}"
 echo "    target: ${NVME_HOST_PATH}/models/${MODEL_NAME}"
+[ "$STAGE_WEIGHTS" = yes ] || echo "    files:  all but *.safetensors (STAGE_WEIGHTS=no)"
 
 k create configmap "model-stager-${MODEL_STAGER_SUFFIX}" --from-file=requirements.txt="${SCRIPT_DIR}/model/requirements.txt" \
     --dry-run=client -o yaml | kubectl label --local -f - app=model-stager -o yaml | k apply -f -
 
 # The single quotes are the point: envsubst gets the variable names, not their values.
 # shellcheck disable=SC2016
-envsubst '${MODEL_REPO} ${MODEL_REVISION} ${MODEL_NAME} ${MODEL_STAGER_SUFFIX} ${INSTANCE_TYPE} ${INSTANCE_TYPE_ALT} ${NVME_HOST_PATH} ${TOLERATIONS} ${NODE_NAME_EXPR}' \
+envsubst '${MODEL_REPO} ${MODEL_REVISION} ${MODEL_NAME} ${MODEL_STAGER_SUFFIX} ${INSTANCE_TYPE} ${INSTANCE_TYPE_ALT} ${NVME_HOST_PATH} ${STAGE_WEIGHTS} ${TOLERATIONS} ${NODE_NAME_EXPR}' \
     < "${SCRIPT_DIR}/model/stage-model-hf-daemonset.yaml" \
     | k apply -f -
 

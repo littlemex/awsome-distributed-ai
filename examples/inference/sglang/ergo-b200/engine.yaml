@@ -369,6 +369,9 @@ spec:
           [ "$ROLE" = decode ] || [ -z "$CHUNKED_PREFILL_SIZE" ] || args+=(--chunked-prefill-size "$CHUNKED_PREFILL_SIZE")
           [ "$ROLE" = agg ] || args+=(--disaggregation-mode "$ROLE" --disaggregation-transfer-backend nixl)
           [ "$ROLE" != prefill ] || args+=(--disaggregation-bootstrap-port 8998)
+          # A node staged with STAGE_WEIGHTS=no holds no weights to read.
+          [ -n "$MX_SERVER_ADDRESS" ] || [ ! -e "/models/$MODEL_NAME/.config-only" ] \
+              || die "/models/$MODEL_NAME holds only the configuration files (STAGE_WEIGHTS=no): start the engine with MODELEXPRESS=on, or stage the weights on this node"
           # Weights from a running engine's GPUs over EFA when ModelExpress
           # knows one of the same model and TP_SIZE, else from /models as
           # without it. A source matches on the model path, TP and EP size,

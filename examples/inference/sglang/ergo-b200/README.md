@@ -135,6 +135,14 @@ kubectl -n "$NAMESPACE" rollout status daemonset/model-stager-ergo --timeout=90m
 
 Each node downloads the weights once. More engines, or restarted engines, on a node that already holds them read them from its NVMe; a node that joins later gets its own stager pod from the DaemonSet and downloads all 80 files from Hugging Face before an engine there can start (549 to 621 s per node on the nodes used), and a replaced node starts again from an empty instance store. The stager has no cache shared between nodes: when many nodes join at once, each one downloads the full checkpoint from Hugging Face at the same time, so the cluster's egress and Hugging Face's rate limits bound how fast they become ready. With nodes that are added automatically, leave `NODE_NAMES` unset: the stager runs only on the nodes it names.
 
+With `MODELEXPRESS=on`, a node that joins while an engine of the same `TP_SIZE` serves elsewhere needs only the configuration files: `STAGE_WEIGHTS=no` stages every file of the revision except the `*.safetensors` weights (15 files, 38 MB for Ergo) with a DaemonSet of its own, `model-stager-ergo-config`, and writes `.config-only` before the marker. An engine there takes its weights and kernel caches from the serving engine (see [ModelExpress](#modelexpress)). The two stagers take a lock on the node, so they never write the directory at once: the config-only one skips a node that holds the weights, and the full one on a config-only node removes the marker, downloads the weights and removes `.config-only`. To stage the weights on the nodes in `FIRST_NODES` (comma-separated names of the nodes where the first engines start) and only the configuration files everywhere else, including nodes that join later:
+
+```bash
+NODE_NAMES="$FIRST_NODES" ./2.stage-model.sh "$MODEL_NAME" "$INSTANCE_TYPE"
+kubectl -n "$NAMESPACE" rollout status daemonset/model-stager-ergo --timeout=90m
+NODE_NAMES= STAGE_WEIGHTS=no ./2.stage-model.sh "$MODEL_NAME" "$INSTANCE_TYPE"
+```
+
 A stager that cannot start waits rather than fails: with `NVME_HOST_PATH` missing its pod stays in `ContainerCreating`, and without egress to Hugging Face or PyPI it restarts. If `kubectl -n "$NAMESPACE" get pods -l app=model-stager` shows either after a minute or two, look at the pod's events and log.
 
 **3. Deploy a layout.** One prefill and one decode engine, one per node:
@@ -198,6 +206,7 @@ What stays: the staged weights on each node's NVMe under `NVME_HOST_PATH/models`
 | `MODEL_NAME`, `SERVED_MODEL_NAME` | (required) | Checkpoint directory name under `NVME_HOST_PATH/models`, and the model name the API serves |
 | `AWS_REGION`, `IMAGE_TAG` | (required), `ergo-nixl1.6.0-mx0.9.0` | `1.build-image.sh` only: ECR Region and the tag it pushes |
 | `MODEL_REPO`, `MODEL_REVISION` | `Amazon-FMR/Ergo`, `6c3135eb42c8ef2ae46eb693e1a503f57432ff26` | `2.stage-model.sh` only: the Hugging Face repository and the commit of it to stage; a branch or tag name is refused, because it can move |
+| `STAGE_WEIGHTS` | `yes` | `2.stage-model.sh` only: `no` stages every file but the `*.safetensors` weights, for nodes whose engines run with `MODELEXPRESS=on` beside a serving engine (step 2) |
 | `LAYOUT` | (required) | `agg` or `pd` |
 | `AGG_REPLICAS` / `PREFILL_REPLICAS`, `DECODE_REPLICAS` | (required) | Engines per role |
 | `TP_SIZE` | (required) | GPUs per engine, `4` or `8`; `ep-size` follows it. `8` is one engine per node, `4` is two. Ergo does not fit on fewer GPUs |
@@ -286,7 +295,7 @@ The ModelExpress server and the engines' ModelExpress listeners (NIXL metadata o
 ### Limits
 
 - A source has to match the engine's `TP_SIZE`. The first engine of each `TP_SIZE` reads from NVMe, and so do engines that start together before any of them serves, such as every engine of a new layout.
-- Every engine still waits for its node's staged copy (`wait-for-weights`, step 2) and reads its `config.json` and tokenizer from it; ModelExpress replaces the read of the weights from NVMe, not the download to a node that has no copy yet.
+- Every engine waits for its node's staged files (`wait-for-weights`, step 2) and reads its `config.json` and tokenizer from them. On a node staged with `STAGE_WEIGHTS=no`, an engine that finds no source has no weights to fall back to: its ranks log `No RDMA source available`, the container exits with `No loading strategy succeeded` and restarts until an engine of its `TP_SIZE` and revision serves; an engine started there with `MODELEXPRESS=off` refuses to start. Stage the weights in full on the nodes where the first engine of each `TP_SIZE` starts.
 - One server pod keeps the index in memory. When it restarts, the engines register again after their next heartbeats are refused; until then a new engine finds no source and reads from NVMe.
 - An engine that is not Ready within 30 minutes of loading its weights does not publish itself.
 - At `TP_SIZE=4` an engine gets four of the node's GPUs and four of its EFA devices, which the GPU and EFA device plugins allocate separately; on the nodes used they were not always on the same CPU socket. ModelExpress pins each GPU to the nearest of the EFA devices the pod has. A rank whose nearest device is on the other CPU socket receives more slowly: in pd 2+2 the slowest rank of each added engine received at 67 and 124 Gb/s, against 382 Gb/s per rank at `TP_SIZE=8`. ModelExpress logs such a rank as `CROSS-SOCKET` when the engine starts. At `TP_SIZE=8` every GPU has its own device on its socket.
@@ -339,6 +348,8 @@ Four settings come with it:
 | Right after a layout change the router answers `no_healthy_workers` | The router adds an engine only after its own health check passes, which can take a minute or two after the pods are Ready. Repeat the request; `./4.measure.sh` waits for it before the first rate |
 | `./4.measure.sh` stops with `the Job ran no rate: ...` | Nothing was measured and there is no verdict. `router has not registered ...` means the router did not count every serving engine within `MEASURE_ROUTER_WAIT_S`; `last:` shows the counts per mode it reported, or the error it returned. Check the router's log and the engines' readiness, then run again |
 | An engine with `MODELEXPRESS=on` exits with `MODELEXPRESS=on needs an ENGINE_IMAGE with the modelexpress package` | `ENGINE_IMAGE` was built before the image carried the ModelExpress client. Build it again with `./1.build-image.sh` |
+| An engine exits with `holds only the configuration files (STAGE_WEIGHTS=no)` | The node was staged with `STAGE_WEIGHTS=no` and the engine runs with `MODELEXPRESS=off`. Deploy with `MODELEXPRESS=on`, or stage the weights on the node (step 2) |
+| With `MODELEXPRESS=on`, an engine restarts after `No loading strategy succeeded for model` | Its node was staged with `STAGE_WEIGHTS=no` and no engine of the same `TP_SIZE` and revision serves. Start one on a node with the weights, or stage the weights on this node |
 | With `MODELEXPRESS=on`, a new engine reads its weights from NVMe although another engine serves (`"weights": "disk"` from `measure/mx_report.py`) | The other engine has another `TP_SIZE` or staged revision, or is not Ready yet (`"published_at": null`), or the server was restarted and the engines have not registered again. `"candidates": "0/0"` means the server offered none; a nonzero count with `disk` means every offered source failed, and the engine's log says why |
 | `./4.measure.sh` stops with `another ./4.measure.sh is running` | Each run holds the ConfigMap `ergo-harness-lock`, which names the machine and process that holds it and since when, and deletes it when it ends. A run killed with `SIGKILL`, or one that could not reach the API server when it ended, leaves it; when that run is gone, delete it with the command the message prints |
 
