@@ -59,3 +59,19 @@ ENV LD_LIBRARY_PATH="/opt/amazon/ofi-nccl/lib:/opt/amazon/efa/lib:/opt/amazon/op
 ENV NCCL_NET_PLUGIN=ofi
 ENV FI_PROVIDER=efa
 ENV FI_EFA_USE_DEVICE_RDMA=1
+
+# Optional extra Python packages: one pip requirement line per package, with
+# its --hash options, for example
+#   modelexpress==0.9.0 --hash=sha256:<digest of the wheel>
+# Empty by default (nothing extra). Installed with --require-hashes, so a line
+# without a hash, or a wheel that does not match it, fails the build, and with
+# --no-deps, so the base image's own torch, grpcio and protobuf stay as they
+# are. Last, so that the layers above stay shared between images that differ
+# only in these.
+ARG EXTRA_REQUIREMENTS=
+RUN if [ -n "${EXTRA_REQUIREMENTS}" ]; then \
+      printf '%s\n' "${EXTRA_REQUIREMENTS}" > /tmp/extra-requirements.txt \
+      && python3 -m pip install --no-cache-dir --no-deps --require-hashes --only-binary=:all: \
+        -r /tmp/extra-requirements.txt \
+      && rm /tmp/extra-requirements.txt; \
+    fi

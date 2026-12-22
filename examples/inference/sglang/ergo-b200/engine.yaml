@@ -19,7 +19,8 @@
 #
 # Every engine is an ordinary pod that sees only its own GPUs and EFA devices: no
 # hostIPC, hostPID or privileged mode. The KV transfer between prefill and decode
-# is RDMA from GPU memory through EFA.
+# is RDMA from GPU memory through EFA. With MODELEXPRESS=on (3.deploy.sh), an
+# engine takes its weights the same way from a running engine when there is one.
 ---
 apiVersion: v1
 kind: Service
@@ -184,6 +185,42 @@ spec:
         # endpoint (host:port) this engine exports its spans to.
         - name: TRACE_ENDPOINT
           value: "${TPL_TRACE_ENDPOINT}"
+        # Empty unless 3.deploy.sh ran with MODELEXPRESS=on: the ModelExpress
+        # server (host:port, modelexpress.yaml) this engine finds a weight
+        # source through and publishes itself to. The MX_* settings below are
+        # read by ModelExpress only, so they do nothing while this is empty.
+        - name: MX_SERVER_ADDRESS
+          value: "${TPL_MX_SERVER_ADDRESS}"
+        - name: MX_NIXL_BACKEND
+          value: LIBFABRIC
+        # Copy the JIT caches (FlashInfer autotune, DeepGEMM, Triton) from the
+        # source too, so a new engine skips most of its kernel tuning.
+        - name: MX_ARTIFACT_TRANSFER
+          value: "1"
+        # Publish this engine as a source only once SGLang's /health passes,
+        # after warmup and CUDA-graph capture, not as soon as the weights are
+        # in GPU memory: an engine that fails during warmup is never offered.
+        - name: MX_ARTIFACT_READY_URL
+          value: http://127.0.0.1:30000/health
+        - name: MODEL_EXPRESS_LOG_LEVEL
+          value: INFO
+        # The address the engine's ModelExpress listeners advertise.
+        - name: MX_WORKER_HOST
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: POD_UID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.uid
         # The image's caches (Triton, FlashInfer, Hugging Face) go under HOME.
         - name: HOME
           value: /tmp
@@ -332,6 +369,34 @@ spec:
           [ "$ROLE" = decode ] || [ -z "$CHUNKED_PREFILL_SIZE" ] || args+=(--chunked-prefill-size "$CHUNKED_PREFILL_SIZE")
           [ "$ROLE" = agg ] || args+=(--disaggregation-mode "$ROLE" --disaggregation-transfer-backend nixl)
           [ "$ROLE" != prefill ] || args+=(--disaggregation-bootstrap-port 8998)
+          # A node staged with STAGE_WEIGHTS=no holds no weights to read.
+          [ -n "$MX_SERVER_ADDRESS" ] || [ ! -e "/models/$MODEL_NAME/.config-only" ] \
+              || die "/models/$MODEL_NAME holds only the configuration files (STAGE_WEIGHTS=no): start the engine with MODELEXPRESS=on, or stage the weights on this node"
+          # Weights from a running engine's GPUs over EFA when ModelExpress
+          # knows one of the same model and TP_SIZE, else from /models as
+          # without it. A source matches on the model path, TP and EP size,
+          # dtype, quantization, ModelExpress version and MX_MODEL_REVISION,
+          # which is the stager's marker (<repo>@<revision>), so an engine
+          # never takes the tensors of another revision staged under the same
+          # path. SGLANG_DG_CACHE_DIR is set to the directory SGLang writes
+          # the DeepGEMM cache to by default, because ModelExpress 0.9.0
+          # looks for it in ~/.cache/deep_gemm when the variable is unset and
+          # would neither publish nor install it.
+          if [ -n "$MX_SERVER_ADDRESS" ]; then
+            python3 -c 'import importlib.metadata as m; m.version("modelexpress")' 2>/dev/null \
+                || die "MODELEXPRESS=on needs an ENGINE_IMAGE with the modelexpress package (./1.build-image.sh)"
+            MX_MODEL_REVISION=$(cat "/models/$MODEL_NAME/.staged") && [ -n "$MX_MODEL_REVISION" ] \
+                || die "cannot read the staged revision from /models/$MODEL_NAME/.staged"
+            export MX_MODEL_REVISION
+            # The kernel caches are offered only between engines of the same
+            # role, TP_SIZE and MoE backend, whose kernels see the same
+            # shapes; ModelExpress's own identity of the Triton, DeepGEMM and
+            # FlashInfer caches does not include the TP size.
+            export MX_ARTIFACT_COMPILE_CONFIG_DIGEST="$ROLE-tp$TP_SIZE-$MOE_A2A_BACKEND"
+            export SGLANG_DG_CACHE_DIR=$HOME/.cache/sglang/deep_gemm
+            args+=(--load-format remote_instance --remote-instance-weight-loader-backend modelexpress
+                   --modelexpress-config '{"transport": "nixl"}')
+          fi
           # Spans of every call, one service name per role. The call's rid
           # (AIPerf sets it) is a span attribute, and k8s.pod.name, from
           # the pod's hostname, names the engine that served it.

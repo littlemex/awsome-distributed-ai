@@ -1,4 +1,4 @@
-"""The kubectl call and the argv lookup that snapshot.py and verify_transport.py share."""
+"""The kubectl call and the argv lookup that snapshot.py, verify_transport.py and mx_report.py share."""
 import os
 import subprocess
 import sys

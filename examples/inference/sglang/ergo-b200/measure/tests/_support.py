@@ -14,10 +14,11 @@ import subprocess
 @contextlib.contextmanager
 def patched_kubectl(module, fake):
     """Monkeypatch `module.kubectl = fake` for the duration of the block and
-    always restore the original attribute afterwards: snapshot.py and
-    verify_transport.py do `from kube import kubectl, flag` and call the
-    module-level name kubectl, so tests still replace
-    snapshot.kubectl / verify_transport.kubectl and restore it."""
+    always restore the original attribute afterwards: snapshot.py,
+    verify_transport.py and mx_report.py import kubectl from kube (the first
+    two also flag) and call the module-level name kubectl, so tests still
+    replace snapshot.kubectl / verify_transport.kubectl / mx_report.kubectl
+    and restore it."""
     original = module.kubectl
     module.kubectl = fake
     try:

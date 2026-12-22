@@ -5,7 +5,10 @@
 # Render or apply one Ergo serving layout on one or more p6-b200 nodes: the
 # SGLang engines of engine.yaml (once per role) and the sgl-router of
 # router.yaml. With TRACE=on it adds Grafana Tempo (tempo.yaml) and
-# has every engine export its OpenTelemetry spans there.
+# has every engine export its OpenTelemetry spans there. With MODELEXPRESS=on
+# it adds the ModelExpress server (modelexpress.yaml), and an engine that
+# starts while another engine of the same TP_SIZE serves pulls its weights
+# from that engine's GPUs over EFA instead of reading them from NVMe.
 #
 # Usage:
 #   ./3.deploy.sh render   print the manifests of the layout in the environment
@@ -59,6 +62,18 @@ case "$TRACE" in
     off) TRACE_ENDPOINT= ;;
     *) die "TRACE must be on or off" ;;
 esac
+# Off by default: an example run that does not ask for it keeps loading the
+# weights from NVMe, as without ModelExpress.
+MODELEXPRESS=${MODELEXPRESS:-off}
+case "$MODELEXPRESS" in
+    on) MX_SERVER_ADDRESS=ergo-b200-modelexpress:8001 ;;
+    off) MX_SERVER_ADDRESS= ;;
+    *) die "MODELEXPRESS must be on or off" ;;
+esac
+# With MODELEXPRESS=on: whether this example admits anyone to the engines'
+# port 30000 (all), or leaves that to a NetworkPolicy of the user's (own).
+ENGINE_API_ACCESS=${ENGINE_API_ACCESS:-all}
+case "$ENGINE_API_ACCESS" in all|own) ;; *) die "ENGINE_API_ACCESS must be all or own" ;; esac
 CPU_PER_ENGINE=${CPU_PER_ENGINE:-32}
 SCHEDULE_TIMEOUT=${SCHEDULE_TIMEOUT:-120}
 is_count "$SCHEDULE_TIMEOUT" || die "SCHEDULE_TIMEOUT must be a positive integer"
@@ -87,6 +102,18 @@ if [ -n "${NODE_NAMES:-}" ]; then
 else
     NODE_NAME_EXPR=""
 fi
+# With MODELEXPRESS=on: the one node the ModelExpress server runs on, apart
+# from NODE_NAMES so that a change of NODE_NAMES does not replace it.
+MX_SERVER_NODE=${MX_SERVER_NODE:-}
+if [ -n "$MX_SERVER_NODE" ]; then
+    [[ "$MX_SERVER_NODE" =~ ^[a-z0-9.-]+$ ]] || die "MX_SERVER_NODE must be one node name"
+    MX_SERVER_NODE_EXPR="- {key: kubernetes.io/hostname, operator: In, values: [\"$MX_SERVER_NODE\"]}"
+    # The NetworkPolicy check pod of apply runs there too.
+    NP_CHECK_NODE="nodeSelector: {kubernetes.io/hostname: \"$MX_SERVER_NODE\"}"
+else
+    MX_SERVER_NODE_EXPR=""
+    NP_CHECK_NODE=""
+fi
 
 # role:replicas pairs of the layout.
 case "$LAYOUT" in
@@ -112,7 +139,8 @@ router_file=router.yaml
 # The manifests' placeholders are ${TPL_<name>}; only those are substituted.
 # These are the values 3.deploy.sh itself owns and has checked above.
 NAMES="ENGINE_IMAGE ROUTER_IMAGE NVME_HOST_PATH INSTANCE_TYPE MODEL_NAME SERVED_MODEL_NAME
-TP_SIZE CPU_PER_ENGINE MEMORY_PER_ENGINE TOLERATIONS ROUTER_TOLERATIONS NODE_NAME_EXPR TRACE_ENDPOINT"
+TP_SIZE CPU_PER_ENGINE MEMORY_PER_ENGINE TOLERATIONS ROUTER_TOLERATIONS NODE_NAME_EXPR TRACE_ENDPOINT
+MX_SERVER_ADDRESS MX_SERVER_NODE_EXPR"
 PER_ROLE="ROLE REPLICAS"
 # Written by render() below as one list item per argument, not by envsubst.
 OWN_LINES="ROUTER_LAYOUT_ARGS"
@@ -137,6 +165,83 @@ done
 # envsubst over one template. VARS names every placeholder of the two
 # templates but ROUTER_LAYOUT_ARGS, which render() writes.
 subst() { envsubst "$VARS" < "$SCRIPT_DIR/$1"; }
+# modelexpress.yaml, without the policy that admits anyone to port 30000 when
+# ENGINE_API_ACCESS=own.
+modelexpress() {
+    subst modelexpress.yaml | awk -v own="$([ "$ENGINE_API_ACCESS" = own ] && echo 1)" '
+        function flush() { if (!(own && doc ~ /\n  name: ergo-b200-modelexpress-api\n/)) printf "%s", doc; doc = "" }
+        /^---$/ {flush()} {doc = doc $0 "\n"} END {flush()}'
+}
+
+# The NetworkPolicies are the only access control of MODELEXPRESS=on: a pod
+# without the engines' label must not reach the server. A plugin that enforces
+# them may take a few seconds to program a new pod, so only a connection that
+# succeeds three times in a row counts as not enforced.
+np_check_pod() {
+    cat <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ergo-b200-np-check
+  labels:
+    app: ergo-b200-np-check
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  tolerations: ${TOLERATIONS}
+  ${NP_CHECK_NODE}
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+  - name: check
+    image: python:3.12.12-slim-bookworm@sha256:593bd06efe90efa80dc4eee3948be7c0fde4134606dd40d8dd8dbcade98e669c
+    command: ["python3", "-c"]
+    args:
+    - |
+      import socket
+      s = socket.socket(); s.settimeout(5)
+      try:
+          s.connect(("ergo-b200-modelexpress", 8001)); print("open")
+      except socket.timeout:
+          print("timeout")
+      except OSError as e:
+          print(type(e).__name__)
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    resources:
+      requests:
+        cpu: 100m
+        memory: 64Mi
+      limits:
+        memory: 128Mi
+YAML
+}
+# 0: the server did not answer; 1: it answered three times; 2: no answer either way.
+np_enforced() {
+    local i r
+    for i in 1 2 3; do
+        k delete pod ergo-b200-np-check --ignore-not-found --wait=true > /dev/null
+        np_check_pod | k create -f - > /dev/null || return 2
+        if ! k wait pod/ergo-b200-np-check --for=jsonpath='{.status.phase}'=Succeeded --timeout=5m > /dev/null 2>&1; then
+            k delete pod ergo-b200-np-check --ignore-not-found --wait=false > /dev/null
+            return 2
+        fi
+        r=$(k logs ergo-b200-np-check | tail -n 1)
+        k delete pod ergo-b200-np-check --wait=false > /dev/null
+        case "$r" in
+            timeout) return 0 ;;
+            open) sleep 10 ;;
+            *) echo "3.deploy.sh: the NetworkPolicy check pod got $r instead of a timeout" >&2; return 2 ;;
+        esac
+    done
+    return 1
+}
 
 render() {
     local pair role
@@ -153,6 +258,7 @@ render() {
         }
         { print }'
     [ "$TRACE" = off ] || subst tempo.yaml
+    [ "$MODELEXPRESS" = off ] || modelexpress
 }
 
 # Engines (of TP_SIZE GPUs each) the layout asks for.
@@ -292,6 +398,27 @@ case "$action" in
             k apply -f - > /dev/null
         # Nothing is removed until the API server has accepted the new manifests.
         k apply --dry-run=server -f "$out" > /dev/null
+        # The server answers before the first engine asks it for a source, so
+        # the first engine finds none and reads its weights from NVMe instead
+        # of failing to reach it. It starts before any engine is removed, so
+        # a server that does not come up leaves the running layout as it was.
+        # The `k apply -f "$out"` below applies it again, unchanged: the
+        # rendered layout includes it, as `render` prints it.
+        if [ "$MODELEXPRESS" = on ]; then
+            modelexpress | k apply -f -
+            k rollout status deployment/ergo-b200-modelexpress --timeout=5m \
+                || die "the ModelExpress server was not Ready within 5 minutes (kubectl -n $NAMESPACE describe pod -l app=ergo-b200-modelexpress); no engine was changed"
+            [ "$ENGINE_API_ACCESS" = all ] || k delete networkpolicy ergo-b200-modelexpress-api --ignore-not-found
+            # A failed check removes nothing: the engines that run keep the
+            # server and the NetworkPolicies, and no engine is changed.
+            # MODELEXPRESS=off and 5.cleanup.sh remove them.
+            if np_enforced; then r=0; else r=$?; fi
+            case "$r" in
+                0) ;;
+                1) die "a pod that is not an engine reached the ModelExpress server on port 8001: the cluster's network plugin does not enforce NetworkPolicy, which MODELEXPRESS=on needs (see the README's Prerequisites). No engine was changed, and the server stays open until you apply with MODELEXPRESS=off" ;;
+                *) die "could not check that NetworkPolicy is enforced: the check pod ergo-b200-np-check was not created, did not finish within 5 minutes, or got neither a timeout nor a connection (kubectl -n $NAMESPACE get events; the pod takes TOLERATIONS). No engine was changed, and the server stays open until you apply with MODELEXPRESS=off" ;;
+            esac
+        fi
         # Engines of a role this layout does not use, or of another TP_SIZE,
         # would keep holding GPUs: a rolling update with maxSurge 0 cannot
         # replace them while the new pods wait for those GPUs.
@@ -307,6 +434,15 @@ case "$action" in
             k rollout status deployment/ergo-b200-tempo --timeout=5m
         elif [ -n "$(k get deployment,service -l app=ergo-b200-tempo -o name)" ]; then
             k delete deployment,service,configmap,networkpolicy -l app=ergo-b200-tempo --ignore-not-found
+        fi
+        # The engines that still run with ModelExpress keep its listeners,
+        # which authenticate no caller, until the rolling update replaces
+        # them, so its NetworkPolicies go only after that.
+        if [ "$MODELEXPRESS" = off ] && [ -n "$(k get deployment,service,networkpolicy -l app=ergo-b200-modelexpress -o name)" ]; then
+            # Up to 15 minutes for each engine, replaced one at a time.
+            k rollout status deployment -l app=ergo-b200 --timeout="$((need * 15))m" \
+                || die "the engines were not all replaced within $((need * 15)) minutes (kubectl -n $NAMESPACE get pods -l app=ergo-b200); the ModelExpress server and its NetworkPolicies stay until an apply with MODELEXPRESS=off, or ./5.cleanup.sh, finds the engines replaced"
+            k delete deployment,service,networkpolicy -l app=ergo-b200-modelexpress --ignore-not-found
         fi
         ;;
 esac
