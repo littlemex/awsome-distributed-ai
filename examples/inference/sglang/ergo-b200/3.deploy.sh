@@ -165,22 +165,66 @@ modelexpress() {
 # without the engines' label must not reach the server. A plugin that enforces
 # them may take a few seconds to program a new pod, so only a connection that
 # succeeds three times in a row counts as not enforced.
+np_check_pod() {
+    cat <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ergo-b200-np-check
+  labels:
+    app: ergo-b200-np-check
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  tolerations: ${TOLERATIONS}
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+  - name: check
+    image: python:3.12.12-slim-bookworm@sha256:593bd06efe90efa80dc4eee3948be7c0fde4134606dd40d8dd8dbcade98e669c
+    command: ["python3", "-c"]
+    args:
+    - |
+      import socket
+      s = socket.socket(); s.settimeout(5)
+      try:
+          s.connect(("ergo-b200-modelexpress", 8001)); print("open")
+      except socket.timeout:
+          print("timeout")
+      except OSError as e:
+          print(type(e).__name__)
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    resources:
+      requests:
+        cpu: 100m
+        memory: 64Mi
+      limits:
+        memory: 128Mi
+YAML
+}
+# 0: the server did not answer; 1: it answered three times; 2: no answer either way.
 np_enforced() {
     local i r
     for i in 1 2 3; do
-        r=$(k run ergo-b200-np-check --rm -i --quiet --restart=Never --pod-running-timeout=5m \
-                --labels=app=ergo-b200-np-check \
-                --image=python:3.12.12-slim-bookworm@sha256:593bd06efe90efa80dc4eee3948be7c0fde4134606dd40d8dd8dbcade98e669c \
-                --command -- python3 -c 'import socket
-s = socket.socket(); s.settimeout(5)
-try:
-    s.connect(("ergo-b200-modelexpress", 8001)); print("open")
-except socket.timeout:
-    print("timeout")' < /dev/null 2>&1 | tail -n 1)
+        k delete pod ergo-b200-np-check --ignore-not-found --wait=true > /dev/null
+        np_check_pod | k create -f - > /dev/null
+        if ! k wait pod/ergo-b200-np-check --for=jsonpath='{.status.phase}'=Succeeded --timeout=5m > /dev/null 2>&1; then
+            k delete pod ergo-b200-np-check --ignore-not-found --wait=false > /dev/null
+            return 2
+        fi
+        r=$(k logs ergo-b200-np-check | tail -n 1)
+        k delete pod ergo-b200-np-check --wait=false > /dev/null
         case "$r" in
             timeout) return 0 ;;
             open) sleep 10 ;;
-            *) die "could not check that NetworkPolicy is enforced: $r" ;;
+            *) echo "3.deploy.sh: the NetworkPolicy check pod got $r instead of a timeout" >&2; return 2 ;;
         esac
     done
     return 1
@@ -352,7 +396,13 @@ case "$action" in
             k rollout status deployment/ergo-b200-modelexpress --timeout=5m \
                 || die "the ModelExpress server was not Ready within 5 minutes (kubectl -n $NAMESPACE describe pod -l app=ergo-b200-modelexpress); no engine was changed"
             [ "$ENGINE_API_ACCESS" = all ] || k delete networkpolicy ergo-b200-modelexpress-api --ignore-not-found
-            np_enforced || die "a pod that is not an engine reached the ModelExpress server on port 8001: the cluster's network plugin does not enforce NetworkPolicy, which MODELEXPRESS=on needs (see the README's Prerequisites); no engine was changed. ./3.deploy.sh apply with MODELEXPRESS=off removes the server"
+            # A server that any pod can reach is not left running.
+            if np_enforced; then r=0; else r=$?; fi
+            if [ "$r" != 0 ]; then
+                k delete deployment,service,networkpolicy -l app=ergo-b200-modelexpress --ignore-not-found > /dev/null
+                [ "$r" != 1 ] || die "a pod that is not an engine reached the ModelExpress server on port 8001: the cluster's network plugin does not enforce NetworkPolicy, which MODELEXPRESS=on needs (see the README's Prerequisites); the server was removed and no engine was changed"
+                die "could not check that NetworkPolicy is enforced: the check pod ergo-b200-np-check did not finish within 5 minutes, or got neither a timeout nor a connection (kubectl -n $NAMESPACE get events; the pod takes TOLERATIONS); the server was removed and no engine was changed"
+            fi
         fi
         # Engines of a role this layout does not use, or of another TP_SIZE,
         # would keep holding GPUs: a rolling update with maxSurge 0 cannot
