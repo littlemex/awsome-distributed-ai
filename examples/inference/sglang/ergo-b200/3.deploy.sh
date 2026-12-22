@@ -396,10 +396,12 @@ case "$action" in
             k rollout status deployment/ergo-b200-modelexpress --timeout=5m \
                 || die "the ModelExpress server was not Ready within 5 minutes (kubectl -n $NAMESPACE describe pod -l app=ergo-b200-modelexpress); no engine was changed"
             [ "$ENGINE_API_ACCESS" = all ] || k delete networkpolicy ergo-b200-modelexpress-api --ignore-not-found
-            # A server that any pod can reach is not left running.
+            # A server that any pod can reach is not left running. The
+            # NetworkPolicies stay: they still guard the engines of an earlier
+            # apply, and MODELEXPRESS=off and 5.cleanup.sh remove them.
             if np_enforced; then r=0; else r=$?; fi
             if [ "$r" != 0 ]; then
-                k delete deployment,service,networkpolicy -l app=ergo-b200-modelexpress --ignore-not-found > /dev/null
+                k delete deployment,service -l app=ergo-b200-modelexpress --ignore-not-found > /dev/null
                 [ "$r" != 1 ] || die "a pod that is not an engine reached the ModelExpress server on port 8001: the cluster's network plugin does not enforce NetworkPolicy, which MODELEXPRESS=on needs (see the README's Prerequisites); the server was removed and no engine was changed"
                 die "could not check that NetworkPolicy is enforced: the check pod ergo-b200-np-check did not finish within 5 minutes, or got neither a timeout nor a connection (kubectl -n $NAMESPACE get events; the pod takes TOLERATIONS); the server was removed and no engine was changed"
             fi
