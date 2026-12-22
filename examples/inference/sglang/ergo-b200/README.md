@@ -144,7 +144,7 @@ kubectl -n "$NAMESPACE" rollout status daemonset/model-stager-ergo --timeout=90m
 NODE_NAMES= STAGE_WEIGHTS=no ./2.stage-model.sh "$MODEL_NAME" "$INSTANCE_TYPE"
 ```
 
-Nodes staged with `STAGE_WEIGHTS=no` alone cannot start any engine: each needs a serving engine of its `TP_SIZE` to take the weights from. Nothing steers an engine to a node that holds the weights, so for an `apply` after which no engine of a `TP_SIZE` would be serving (the first `apply` of a layout, a change of `TP_SIZE`, or replacing the only engine of a `TP_SIZE`), set `NODE_NAMES="$FIRST_NODES"` for that `apply`, and leave it unset for the later ones that add engines.
+Nodes staged with `STAGE_WEIGHTS=no` alone cannot start any engine: each needs a serving engine of its `TP_SIZE` to take the weights from. Nothing steers an engine to a node that holds the weights, so for an `apply` after which no engine of a `TP_SIZE` would be serving (the first `apply` of a layout, a change of `TP_SIZE`, or replacing the only engine of a `TP_SIZE`), set `NODE_NAMES="$FIRST_NODES"` for that `apply`, and leave it unset for the later ones that add engines. The later `apply` with another `NODE_NAMES` replaces the running engines of the layout one at a time, as a rolling update, and each replacement takes its weights from the engines that serve.
 
 A stager that cannot start waits rather than fails: with `NVME_HOST_PATH` missing its pod stays in `ContainerCreating`, and without egress to Hugging Face or PyPI it restarts. If `kubectl -n "$NAMESPACE" get pods -l app=model-stager` shows either after a minute or two, look at the pod's events and log.
 
@@ -225,7 +225,7 @@ What stays: the staged weights on each node's NVMe under `NVME_HOST_PATH/models`
 | `MODELEXPRESS` | `off` | `3.deploy.sh` only: `on` also deploys the ModelExpress server (`modelexpress.yaml`) and its NetworkPolicies, and every engine loads through ModelExpress: from a running engine of the same `TP_SIZE` over EFA when there is one, else from NVMe. `off` loads from NVMe only and removes a server left by an earlier `on`. See [ModelExpress](#modelexpress) |
 | `CPU_PER_ENGINE`, `MEMORY_PER_ENGINE` | `32`, `256Gi` | Pod requests per engine |
 | `TOLERATIONS` | the `nvidia.com/gpu` taint | Tolerations for every pod |
-| `NODE_NAMES` | any node of `INSTANCE_TYPE` | `kubernetes.io/hostname` values of the nodes the pods may land on |
+| `NODE_NAMES` | any node of `INSTANCE_TYPE` | `kubernetes.io/hostname` values of the nodes the pods may land on; the ModelExpress server is placed by `INSTANCE_TYPE` alone, so that a change of `NODE_NAMES` between applies leaves it and its index as they are |
 | `MEASURE_RATES`, `MEASURE_DURATION_S` | `smoke`: `1`, `30`; `full`: `0.5 1 2 4`, `120` | `4.measure.sh` only: offered tasks per second, and seconds per rate |
 | `MEASURE_ISL`, `MEASURE_OSL` | `1000`, `200` | `4.measure.sh` only: input and output tokens per request AIPerf synthesizes |
 | `MEASURE_WARMUP_COUNT` | `10` | `4.measure.sh` only: requests discarded before each rate is scored |

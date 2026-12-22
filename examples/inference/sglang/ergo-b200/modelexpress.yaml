@@ -116,7 +116,9 @@ spec:
       labels:
         app: ergo-b200-modelexpress
     spec:
-      # On a node of the layout, which the namespace is known to be able to use.
+      # On a node of INSTANCE_TYPE, but not limited to NODE_NAMES: with
+      # strategy Recreate, a change of NODE_NAMES between applies would
+      # otherwise replace the server and empty its index.
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -127,7 +129,6 @@ spec:
                 values:
                 - ${TPL_INSTANCE_TYPE}
                 - ml.${TPL_INSTANCE_TYPE}
-              ${TPL_NODE_NAME_EXPR}
       tolerations: ${TPL_TOLERATIONS}
       automountServiceAccountToken: false
       securityContext:
