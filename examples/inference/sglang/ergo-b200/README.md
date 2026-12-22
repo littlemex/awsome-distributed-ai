@@ -59,6 +59,7 @@ Not covered:
 | [`3.deploy.sh`](3.deploy.sh) | Renders and applies the layout in the environment: `render` or `apply` |
 | [`4.measure.sh`](4.measure.sh), [`measure/`](measure) | Sends load through the router from an NVIDIA AIPerf Job in the cluster, checks the layout before and after and, for PD, the EFA transport, and reports a verdict: `smoke` or `full` |
 | [`tempo.yaml`](tempo.yaml) | Grafana Tempo, deployed only with `TRACE=on` to collect the engines' spans (see [Tracing](#tracing)) |
+| [`modelexpress.yaml`](modelexpress.yaml) | The NVIDIA ModelExpress server and its NetworkPolicies, deployed only with `MODELEXPRESS=on`, so that a new engine takes its weights from a running one (see [ModelExpress](#modelexpress)) |
 | [`5.cleanup.sh`](5.cleanup.sh) | Removes everything steps 2 to 4 created; the staged weights stay on the nodes |
 | [`engine.yaml`](engine.yaml) | One engine role (`agg`, `prefill` or `decode`): a Service whose labels the router matches, and a Deployment of identical engines. Its entrypoint script builds the `sglang serve` command line |
 | [`router.yaml`](router.yaml) | sgl-router with namespace-scoped, read-only discovery RBAC; `3.deploy.sh` fills in the selectors of the agg or the prefill and decode engines |
@@ -73,7 +74,7 @@ The cluster has to provide the pieces in the table. A cluster created from [`arc
 | Ready `p6-b200.48xlarge` nodes, as many as the layout needs, in one Availability Zone, in a security group that allows all traffic between its members | EFA traffic stays within one AZ and needs the [EFA security group rules](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa-start.html#efa-start-security) | Yes | Add a node group with one EFA interface per network card ([EFA on EKS](https://docs.aws.amazon.com/eks/latest/userguide/node-efa.html)) |
 | Each node advertises `nvidia.com/gpu: 8` and `vpc.amazonaws.com/efa: 8` | The engines request both | Yes | Install the [NVIDIA device plugin](https://github.com/NVIDIA/k8s-device-plugin) or the GPU Operator, and the [EFA device plugin](https://github.com/aws/eks-charts/tree/master/stable/aws-efa-k8s-device-plugin) |
 | Each node's instance-store NVMe mounted at `NVME_HOST_PATH` | The weights (about 630 GB) are copied there once per node and read from there at every engine start; the root volume cannot hold them | Yes, assembled as RAID0 at `/mnt/k8s-disks/0` | `localStorage: strategy: RAID0` in the nodeadm `NodeConfig`, or `instanceStorePolicy: RAID0` on a Karpenter `EC2NodeClass` (both mount at `/mnt/k8s-disks/0`); `/opt/dlami/nvme` on SageMaker HyperPod EKS |
-| Egress from the pods to `huggingface.co` and the hosts it serves files from, to PyPI (`pypi.org`, `files.pythonhosted.org`), to `nvcr.io` and to Docker Hub | The weight stager of step 2 downloads the public [`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo) repository at a pinned revision, with `huggingface_hub` installed from PyPI against the hashes in [`model/requirements.txt`](model/requirements.txt); the harness Job of step 4 runs NVIDIA's AIPerf image from `nvcr.io`; the stager, and on a PD layout the EFA counter readers, run the `python` image from Docker Hub; every image by digest | Yes, through the NAT gateway | Allow them, or mirror the images and the packages |
+| Egress from the pods to `huggingface.co` and the hosts it serves files from, to PyPI (`pypi.org`, `files.pythonhosted.org`), to `nvcr.io` and to Docker Hub | The weight stager of step 2 downloads the public [`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo) repository at a pinned revision, with `huggingface_hub` installed from PyPI against the hashes in [`model/requirements.txt`](model/requirements.txt); the harness Job of step 4 runs NVIDIA's AIPerf image from `nvcr.io`; the stager, and on a PD layout the EFA counter readers, run the `python` image from Docker Hub; with `MODELEXPRESS=on`, the ModelExpress server's image comes from `nvcr.io` and its Redis sidecar's from Docker Hub; every image by digest | Yes, through the NAT gateway | Allow them, or mirror the images and the packages |
 | The namespace admits `hostPath` volumes, and for `./4.measure.sh` on a PD layout also `hostNetwork` | The engines, the router, the stager and the harness read the weights from `NVME_HOST_PATH`; the EFA counter readers run on the host network, the only network namespace in which a pod sees the devices' `hw_counters`. Both are outside the Pod Security Standards `baseline` level | Yes, unless the namespace carries a `pod-security.kubernetes.io/enforce` label | Label the namespace `pod-security.kubernetes.io/enforce=privileged`, or exempt it from your admission policy |
 
 On the client, the machine you run the commands below from: `kubectl` for the cluster, the AWS CLI, `envsubst` (GNU gettext), Python 3 and `tar` for step 4, and Docker for step 1. The commands below run from this directory.
@@ -84,7 +85,7 @@ The steps need these Kubernetes permissions, where apply means get, create and p
 |---|---|
 | 0 | get on ServiceAccounts (the namespace's `default`, to see that the namespace exists); list on nodes; create, get, list and delete on pods, get on `pods/log` and list on events, for the `NVME_HOST_PATH` check; the check on creating Deployments asks the API server and needs no permission of its own |
 | 2 | apply on ConfigMaps and DaemonSets, and list and watch on DaemonSets for `rollout status` |
-| 3 | apply on Deployments, Services, ServiceAccounts, Roles and RoleBindings, and with `TRACE=on` on ConfigMaps and NetworkPolicies; delete by label on Deployments and Services, and on ConfigMaps and NetworkPolicies to remove Tempo; list on pods; list and watch on Deployments for `rollout status`. list on nodes is optional: without it the capacity check before apply is skipped |
+| 3 | apply on Deployments, Services, ServiceAccounts, Roles and RoleBindings, with `TRACE=on` on ConfigMaps and NetworkPolicies, and with `MODELEXPRESS=on` on NetworkPolicies; delete by label on Deployments and Services, on ConfigMaps and NetworkPolicies to remove Tempo, and on NetworkPolicies to remove the ModelExpress server; list on pods; list and watch on Deployments for `rollout status`. list on nodes is optional: without it the capacity check before apply is skipped |
 | 4 | get, list and watch on Deployments; get and list on pods; create, get and delete on ConfigMaps; apply, get, list and delete on Jobs; apply, delete, list and watch on DaemonSets; get on `pods/log`; get on `pods/proxy`, which reads each engine's count of finished requests from its `/metrics`; create on `pods/exec`, which copies the results out and, for PD, reads the engines' launch plans and the EFA counters. |
 | 5 | delete by label on Deployments, Services, ServiceAccounts, Roles, RoleBindings, ConfigMaps, NetworkPolicies, Jobs, DaemonSets and pods (the preflight check pods); delete on ConfigMaps; list and watch on pods |
 
@@ -118,7 +119,7 @@ Every script passes `NAMESPACE` to each `kubectl` call itself and never changes 
 ./0.preflight.sh "$INSTANCE_TYPE" 8 8 envsubst aws docker
 ```
 
-**1. Build the engine image.** Builds on the pinned base image and pushes to the ECR repository `ergo-sglang`; the last line is the image by digest:
+**1. Build the engine image.** Builds on the pinned base image and pushes to the ECR repository `ergo-sglang`; the last line is the image by digest. The image carries the ModelExpress client package for `MODELEXPRESS=on`, pinned by version and wheel hash; with `MODELEXPRESS=off` nothing uses it:
 
 ```bash
 export ENGINE_IMAGE="$(./1.build-image.sh | tail -n 1)"
@@ -195,7 +196,7 @@ What stays: the staged weights on each node's NVMe under `NVME_HOST_PATH/models`
 | `INSTANCE_TYPE` | (required) | Node type, `p6-b200.48xlarge` |
 | `NVME_HOST_PATH` | (required; `2.stage-model.sh` defaults to `/mnt/k8s-disks/0`) | Node path of the instance-store NVMe |
 | `MODEL_NAME`, `SERVED_MODEL_NAME` | (required) | Checkpoint directory name under `NVME_HOST_PATH/models`, and the model name the API serves |
-| `AWS_REGION`, `IMAGE_TAG` | (required), `ergo-nixl1.6.0` | `1.build-image.sh` only: ECR Region and the tag it pushes |
+| `AWS_REGION`, `IMAGE_TAG` | (required), `ergo-nixl1.6.0-mx0.9.0` | `1.build-image.sh` only: ECR Region and the tag it pushes |
 | `MODEL_REPO`, `MODEL_REVISION` | `Amazon-FMR/Ergo`, `6c3135eb42c8ef2ae46eb693e1a503f57432ff26` | `2.stage-model.sh` only: the Hugging Face repository and the commit of it to stage; a branch or tag name is refused, because it can move |
 | `LAYOUT` | (required) | `agg` or `pd` |
 | `AGG_REPLICAS` / `PREFILL_REPLICAS`, `DECODE_REPLICAS` | (required) | Engines per role |
@@ -208,6 +209,7 @@ What stays: the staged weights on each node's NVMe under `NVME_HOST_PATH/models`
 | `MOE_A2A_BACKEND` | `none` | MoE token exchange inside each engine: `none` or `deepep_v2` (DeepEP v2 in direct mode, on GIN type `2`) |
 | `KV_CACHE_DTYPE` | (required) | KV cache data type, `fp8_e4m3` for Ergo |
 | `TRACE` | `off` | `3.deploy.sh` only: `on` also deploys Grafana Tempo (`tempo.yaml`) in the namespace, and every engine exports the OpenTelemetry spans of each call to it under the service name `sglang-<role>`, tagged with the call's `rid` and the engine's pod name. `off` deploys no Tempo and removes one left by an earlier `on`. See [Tracing](#tracing) |
+| `MODELEXPRESS` | `off` | `3.deploy.sh` only: `on` also deploys the ModelExpress server (`modelexpress.yaml`) and its NetworkPolicies, and every engine loads through ModelExpress: from a running engine of the same `TP_SIZE` over EFA when there is one, else from NVMe. `off` loads from NVMe only and removes a server left by an earlier `on`. See [ModelExpress](#modelexpress) |
 | `CPU_PER_ENGINE`, `MEMORY_PER_ENGINE` | `32`, `256Gi` | Pod requests per engine |
 | `TOLERATIONS` | the `nvidia.com/gpu` taint | Tolerations for every pod |
 | `NODE_NAMES` | any node of `INSTANCE_TYPE` | `kubernetes.io/hostname` values of the nodes the pods may land on |
@@ -240,6 +242,44 @@ The join is by attribute, not by trace: AIPerf sends no `traceparent`, so a PD c
 
 With `TRACE=on`, `./4.measure.sh smoke` on pd 1+1 at `TP_SIZE=8` passed with `trace_status` `JOINED`: each of the 20 successful calls had one span from the prefill pod and one from the decode pod. With Tempo scaled to zero, the same run failed with `trace_join_missing` and `trace_query_failed`, and after `TRACE=off ./3.deploy.sh apply` it passed with `trace_status` `n/a` and no Tempo objects left.
 
+## ModelExpress
+
+With `MODELEXPRESS=on`, an engine that starts while another engine of the same model and `TP_SIZE` serves takes its weights from that engine's GPU memory over EFA, using [NVIDIA ModelExpress](https://github.com/ai-dynamo/modelexpress) 0.9.0, instead of reading them from its node's NVMe, and with them the kernel caches that engine has built, instead of tuning its kernels again. It changes how an engine starts and nothing about how it serves: the engines' command lines differ only in the three loader flags below. It is off by default.
+
+### How it works
+
+`3.deploy.sh apply` first applies [`modelexpress.yaml`](modelexpress.yaml) and waits for it: the ModelExpress server (gRPC on port 8001, image pinned by digest), which keeps an index of the engines that can serve as a source in a Redis sidecar that listens only on the pod's loopback address and keeps nothing on disk. Then it applies the engines, each with `MX_SERVER_ADDRESS=ergo-b200-modelexpress:8001`, and each engine starts SGLang with `--load-format remote_instance --remote-instance-weight-loader-backend modelexpress --modelexpress-config '{"transport": "nixl"}'`. SGLang then hands the weight loading to the ModelExpress client package, which the image carries (`./1.build-image.sh`, pinned by version and wheel hash):
+
+1. Each rank asks the server for sources whose identity matches its own: the model path, the TP, EP and PP sizes, the dtype, the quantization, the ModelExpress version and `MX_MODEL_REVISION`, which the engine sets to the stager's marker (`<repo>@<revision>`), so an engine never takes the tensors of another revision staged under the same path.
+2. With no such source, the rank reads its weights from `/models` like SGLang's own loader, and registers them with NIXL. With one, rank *i* reads its tensors from rank *i* of the source by RDMA through NIXL's LIBFABRIC backend on EFA, one EFA device per GPU, and with `MX_ARTIFACT_TRANSFER=1` the source's kernel caches too (FlashInfer autotuning, DeepGEMM, Triton), before SGLang initializes the model. The caches are offered only between engines of the same role, `TP_SIZE` and `MOE_A2A_BACKEND` (`MX_ARTIFACT_COMPILE_CONFIG_DIGEST`), whose kernels see the same shapes.
+3. The engine publishes itself as a source only when SGLang's `/health` passes (`MX_ARTIFACT_READY_URL`), that is, after warmup and CUDA-graph capture, and from then on sends a heartbeat every 30 seconds. An engine that fails before it serves has never been offered to another; the server stops offering one whose heartbeats stop for 90 seconds, and a rank whose source fails tries another or falls back to NVMe.
+
+Scaling a role, or adding engines of an existing role and `TP_SIZE`, needs nothing beyond `MODELEXPRESS=on` on every `apply`:
+
+```bash
+export LAYOUT=agg TP_SIZE=8 MODELEXPRESS=on
+AGG_REPLICAS=1 ./3.deploy.sh apply
+kubectl -n "$NAMESPACE" rollout status deployment -l 'app in (ergo-b200, ergo-b200-router)' --timeout=70m
+AGG_REPLICAS=2 ./3.deploy.sh apply
+kubectl -n "$NAMESPACE" rollout status deployment -l 'app in (ergo-b200, ergo-b200-router)' --timeout=70m
+python3 measure/mx_report.py "$NAMESPACE"
+```
+
+`mx_report.py` prints one line per engine; the second engine above shows `"weights": "p2p"`, `"received_gb": 636.4` (8 ranks of 79.55 GB) and the caches it installed, and every engine `"published_after_ready": true`. `MODELEXPRESS=off` (or unset) on the next `apply` restarts the engines with SGLang's own loader and removes the server and its NetworkPolicies; `./5.cleanup.sh` removes them with the rest.
+
+### Security
+
+The ModelExpress server and the engines' ModelExpress listeners (NIXL metadata on port 5555 and worker gRPC on port 6555, plus the GPU index) authenticate no caller. With `MODELEXPRESS=on`, `modelexpress.yaml` therefore adds two NetworkPolicies: the server admits only the engines of the namespace, on port 8001; the engines keep port 30000 (the API, `/health`, `/metrics`) open as before and admit every other port, among them those listeners and the KV bootstrap port 8998, only from the engines of the namespace. They take effect only where the cluster's network plugin enforces NetworkPolicy; on EKS, the VPC CNI does when its network policy agent is enabled ([Limit pod traffic with Kubernetes network policies](https://docs.aws.amazon.com/eks/latest/userguide/cni-network-policy.html)). The weight and cache transfers are RDMA over EFA and do not pass through the pod network, as the KV transfer does not. The server runs as its image's non-root user and Redis as its image's `redis` user with a read-only root file system, both with every capability dropped and no Kubernetes credentials. The client package is in the image, so an engine installs nothing at start.
+
+### Limits
+
+- A source has to match the engine's `TP_SIZE`. The first engine of each `TP_SIZE` reads from NVMe, and so do engines that start together before any of them serves, such as every engine of a new layout.
+- Every engine still waits for its node's staged copy (`wait-for-weights`, step 2) and reads its `config.json` and tokenizer from it; ModelExpress replaces the read of the weights from NVMe, not the download to a node that has no copy yet.
+- One server pod keeps the index in memory. When it restarts, the engines register again after their next heartbeats are refused; until then a new engine finds no source and reads from NVMe.
+- An engine that is not Ready within 30 minutes of loading its weights does not publish itself.
+- At `TP_SIZE=4` an engine gets four of the node's GPUs and four of its EFA devices, which the GPU and EFA device plugins allocate separately; on the nodes used they were not always on the same CPU socket. ModelExpress pins each GPU to the nearest of the EFA devices the pod has. A rank whose nearest device is on the other CPU socket receives more slowly; ModelExpress logs it as `CROSS-SOCKET` when the engine starts. At `TP_SIZE=8` every GPU has its own device on its socket.
+- Checked with `MOE_A2A_BACKEND=none` only.
+
 ## Memory
 
 With `MEM_FRACTION_STATIC=auto` the engines run with SGLang's post-capture KV sizing (`SGLANG_ENABLE_POST_CAPTURE_KV_SIZING=1`): an engine reserves address space for its KV pool, captures its CUDA graphs and warms up its kernels, and only then backs the pool with the memory actually left. The memory those steps take is measured, not estimated up front, which is what a fixed fraction gets wrong in both directions on Ergo: a decode engine given SGLang's up-front estimate fails at start-up, and a fraction low enough for every role leaves much of the GPU unused. Ergo mixes full-attention layers with sliding-window (SWA) layers, and SGLang sizes them as two pools; the counts below are `full_layer_tokens`, the full-attention pool's size, from SGLang's `Post-capture KV sizing` log line. A decode engine's full-attention KV pool held these many tokens; the `auto` counts for `deepep_v2` were measured before decode engines kept memory for the sampler outside the pool (the last item below), so a decode engine gets fewer now:
@@ -266,6 +306,7 @@ Four settings come with it:
 | NIXL | 1.6.0 |
 | EFA installer | 1.52.0 (aws-ofi-nccl 1.23.0, NGC package) |
 | NCCL | 2.31.2 |
+| ModelExpress (`MODELEXPRESS=on`) | Client `modelexpress==0.9.0`, the PyPI wheel for CPython 3.12 on x86_64, by hash, installed without its dependencies; server `nvcr.io/nvidia/ai-dynamo/modelexpress-server:0.9.0@sha256:00d6172f54fbc6be1982a42bff41664490c35b507a4a83b54f6c1f06bccce71e`; Redis `docker.io/library/redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe` |
 | sgl-router | `lmsysorg/sgl-router@sha256:461d547638d07c7f6097d4809823239bc932a58b3af869fb3e2a4f548dee969f` (v0.1.0) |
 | Load generator | NVIDIA AIPerf 0.15.0, `nvcr.io/nvidia/ai-dynamo/aiperf:0.15.0@sha256:d35c5ca78e2a5b7be83410ac78b6a21948cbf0d0859239f1deb4a678f20bde4c` |
 | Kubernetes | 1.35 |
@@ -285,6 +326,8 @@ Four settings come with it:
 | DeepEP v2 engines log `GIN: DevComm setup failed on all available backends` | NCCL loaded no network plugin, or GIN type `5` was forced. Keep `NCCL_NET_PLUGIN=ofi` and type `2` (see [Notes](#notes)) |
 | Right after a layout change the router answers `no_healthy_workers` | The router adds an engine only after its own health check passes, which can take a minute or two after the pods are Ready. Repeat the request; `./4.measure.sh` waits for it before the first rate |
 | `./4.measure.sh` stops with `the Job ran no rate: ...` | Nothing was measured and there is no verdict. `router has not registered ...` means the router did not count every serving engine within `MEASURE_ROUTER_WAIT_S`; `last:` shows the counts per mode it reported, or the error it returned. Check the router's log and the engines' readiness, then run again |
+| An engine with `MODELEXPRESS=on` exits with `MODELEXPRESS=on needs an ENGINE_IMAGE with the modelexpress package` | `ENGINE_IMAGE` was built before the image carried the ModelExpress client. Build it again with `./1.build-image.sh` |
+| With `MODELEXPRESS=on`, a new engine reads its weights from NVMe although another engine serves (`"weights": "disk"` from `measure/mx_report.py`) | The other engine has another `TP_SIZE` or staged revision, or is not Ready yet (`"published_at": null`), or the server was restarted and the engines have not registered again. `"candidates": "0/0"` means the server offered none; a nonzero count with `disk` means every offered source failed, and the engine's log says why |
 | `./4.measure.sh` stops with `another ./4.measure.sh is running` | Each run holds the ConfigMap `ergo-harness-lock`, which names the machine and process that holds it and since when, and deletes it when it ends. A run killed with `SIGKILL`, or one that could not reach the API server when it ended, leaves it; when that run is gone, delete it with the command the message prints |
 
 ## Notes
@@ -293,4 +336,4 @@ Four settings come with it:
 - **Container hardening.** The engines run as the image's `ubuntu` user (uid 1000) with every Linux capability dropped and the runtime's default seccomp profile; the router runs as uid 65532 with a read-only root filesystem. The harness Job's container runs as the AIPerf image's non-root user (uid 1000); it drops every capability, uses the default seccomp profile, cannot escalate privileges and mounts no Kubernetes credentials. No `IPC_LOCK` is needed: libfabric pins the memory GPUDirect RDMA registers within the container runtime's memlock limit, which on the nodes used was unlimited. If `ulimit -l` in an engine prints a number on your nodes, raise the runtime's limit. `kubectl cp` into an engine fails, because `tar` cannot set the files' owner; stream a file in with `kubectl exec -i` instead.
 - **Start-up.** A cold start (weights from NVMe, then CUDA-graph capture) took about 6 minutes per layout, from `./3.deploy.sh apply` to every engine Ready; the startup probe allows up to an hour, and `progressDeadlineSeconds` is 4200 on the engines and the router, so image pull time fits too.
 - **Layout changes are not rolling.** `apply` deletes the engines of a role the new layout does not use, or of another `TP_SIZE`, before it creates the new ones, and an engine Deployment replaces its pods one at a time without a surge (an engine holds all its GPUs). A change of layout, or of a one-replica role, leaves the router without that role for a cold start.
-- **Network access.** The engines and the router accept traffic from any pod in the cluster: the example has no NetworkPolicy. In a shared cluster, add one that admits to the engines only the router (port 30000) and the other engines of the layout (decode reaches prefill's bootstrap port 8998), and to the router (port 30080) only your clients and the harness. With `TRACE=on`, `tempo.yaml` adds a NetworkPolicy for Tempo itself: the engines send spans to it on port 4317 and the harness reads them on port 3200, and a policy of your own has to admit both. The KV transfer over EFA does not pass through the pod network.
+- **Network access.** With `MODELEXPRESS=off`, the engines and the router accept traffic from any pod in the cluster: the example has no NetworkPolicy of its own for them. With `MODELEXPRESS=on`, `modelexpress.yaml` limits every engine port but 30000 to the engines of the namespace (see [ModelExpress](#modelexpress)). In a shared cluster, add one that admits to the engines only the router (port 30000) and the other engines of the layout (decode reaches prefill's bootstrap port 8998), and to the router (port 30080) only your clients and the harness. With `TRACE=on`, `tempo.yaml` adds a NetworkPolicy for Tempo itself: the engines send spans to it on port 4317 and the harness reads them on port 3200, and a policy of your own has to admit both. The KV transfer over EFA does not pass through the pod network.

@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: MIT-0
 #
 # Remove everything steps 2 to 4 created in the namespace: the engines, the
-# router, the trace store of TRACE=on, the harness Job, its ConfigMap and its run lock, the EFA counter
+# router, the trace store of TRACE=on, the ModelExpress server and its
+# NetworkPolicies of MODELEXPRESS=on, the harness Job, its ConfigMap and its run lock, the EFA counter
 # readers and the weight stagers and their ConfigMaps. Reads no other setting: everything carries one of
 # the labels below. Kept on purpose: the weights staged on the nodes' NVMe (a
 # later ./2.stage-model.sh of the same revision skips the download; remove
@@ -22,12 +23,13 @@ echo "5.cleanup.sh: deleting in context $(kubectl config current-context), names
 k delete deployment,service -l app=ergo-b200 --ignore-not-found
 k delete deployment,service,serviceaccount,role,rolebinding -l app=ergo-b200-router --ignore-not-found
 k delete deployment,service,configmap,networkpolicy -l app=ergo-b200-tempo --ignore-not-found
+k delete deployment,service,networkpolicy -l app=ergo-b200-modelexpress --ignore-not-found
 k delete job -l app=ergo-harness --ignore-not-found
 k delete configmap ergo-harness ergo-harness-lock --ignore-not-found
 k delete daemonset efa-counter-reader --ignore-not-found
 k delete daemonset,configmap -l app=model-stager --ignore-not-found
 k delete pod -l app=ergo-preflight --ignore-not-found
-pods='app in (ergo-b200, ergo-b200-router, ergo-b200-tempo, ergo-harness, efa-counter-reader, model-stager, ergo-preflight)'
+pods='app in (ergo-b200, ergo-b200-router, ergo-b200-tempo, ergo-b200-modelexpress, ergo-harness, efa-counter-reader, model-stager, ergo-preflight)'
 if [ -n "$(k get pods -l "$pods" -o name)" ]; then
     k wait --for=delete pod -l "$pods" --timeout=10m
 fi

@@ -5,7 +5,10 @@
 # Render or apply one Ergo serving layout on one or more p6-b200 nodes: the
 # SGLang engines of engine.yaml (once per role) and the sgl-router of
 # router.yaml. With TRACE=on it adds Grafana Tempo (tempo.yaml) and
-# has every engine export its OpenTelemetry spans there.
+# has every engine export its OpenTelemetry spans there. With MODELEXPRESS=on
+# it adds the ModelExpress server (modelexpress.yaml), and an engine that
+# starts while another engine of the same TP_SIZE serves pulls its weights
+# from that engine's GPUs over EFA instead of reading them from NVMe.
 #
 # Usage:
 #   ./3.deploy.sh render   print the manifests of the layout in the environment
@@ -58,6 +61,14 @@ case "$TRACE" in
     on) TRACE_ENDPOINT=ergo-b200-tempo:4317 ;;
     off) TRACE_ENDPOINT= ;;
     *) die "TRACE must be on or off" ;;
+esac
+# Off by default: an example run that does not ask for it keeps loading the
+# weights from NVMe, as without ModelExpress.
+MODELEXPRESS=${MODELEXPRESS:-off}
+case "$MODELEXPRESS" in
+    on) MX_SERVER_ADDRESS=ergo-b200-modelexpress:8001 ;;
+    off) MX_SERVER_ADDRESS= ;;
+    *) die "MODELEXPRESS must be on or off" ;;
 esac
 CPU_PER_ENGINE=${CPU_PER_ENGINE:-32}
 SCHEDULE_TIMEOUT=${SCHEDULE_TIMEOUT:-120}
@@ -112,7 +123,8 @@ router_file=router.yaml
 # The manifests' placeholders are ${TPL_<name>}; only those are substituted.
 # These are the values 3.deploy.sh itself owns and has checked above.
 NAMES="ENGINE_IMAGE ROUTER_IMAGE NVME_HOST_PATH INSTANCE_TYPE MODEL_NAME SERVED_MODEL_NAME
-TP_SIZE CPU_PER_ENGINE MEMORY_PER_ENGINE TOLERATIONS ROUTER_TOLERATIONS NODE_NAME_EXPR TRACE_ENDPOINT"
+TP_SIZE CPU_PER_ENGINE MEMORY_PER_ENGINE TOLERATIONS ROUTER_TOLERATIONS NODE_NAME_EXPR TRACE_ENDPOINT
+MX_SERVER_ADDRESS"
 PER_ROLE="ROLE REPLICAS"
 # Written by render() below as one list item per argument, not by envsubst.
 OWN_LINES="ROUTER_LAYOUT_ARGS"
@@ -153,6 +165,7 @@ render() {
         }
         { print }'
     [ "$TRACE" = off ] || subst tempo.yaml
+    [ "$MODELEXPRESS" = off ] || subst modelexpress.yaml
 }
 
 # Engines (of TP_SIZE GPUs each) the layout asks for.
@@ -298,6 +311,13 @@ case "$action" in
         keep=$(for pair in $roles; do printf '%s,' "${pair%%:*}"; done)
         k delete deployment,service -l "app=ergo-b200,component notin (${keep%,})" --ignore-not-found
         k delete deployment -l "app=ergo-b200,tp-size!=${TP_SIZE}" --ignore-not-found
+        # The server answers before the first engine asks it for a source, so
+        # the first engine finds none and reads its weights from NVMe instead
+        # of failing to reach it.
+        if [ "$MODELEXPRESS" = on ]; then
+            subst modelexpress.yaml | k apply -f -
+            k rollout status deployment/ergo-b200-modelexpress --timeout=5m
+        fi
         k apply -f "$out"
         wait_for_schedule "$backup" $((need + 1))
         [ -z "$backup" ] || rm -f "$backup"
@@ -307,6 +327,9 @@ case "$action" in
             k rollout status deployment/ergo-b200-tempo --timeout=5m
         elif [ -n "$(k get deployment,service -l app=ergo-b200-tempo -o name)" ]; then
             k delete deployment,service,configmap,networkpolicy -l app=ergo-b200-tempo --ignore-not-found
+        fi
+        if [ "$MODELEXPRESS" = off ] && [ -n "$(k get deployment,service,networkpolicy -l app=ergo-b200-modelexpress -o name)" ]; then
+            k delete deployment,service,networkpolicy -l app=ergo-b200-modelexpress --ignore-not-found
         fi
         ;;
 esac
