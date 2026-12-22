@@ -120,7 +120,7 @@ Every script passes `NAMESPACE` to each `kubectl` call itself and never changes 
 ./0.preflight.sh "$INSTANCE_TYPE" 8 8 envsubst aws docker
 ```
 
-**1. Build the engine image.** Builds on the pinned base image and pushes to the ECR repository `ergo-sglang`; the last line is the image by digest. The image carries the ModelExpress client package for `MODELEXPRESS=on`, pinned by version and wheel hash; with `MODELEXPRESS=off` nothing uses it:
+**1. Build the engine image.** Builds on the pinned base image and pushes to the ECR repository `ergo-sglang`; the last line is the image by digest. The image is not published anywhere: this step needs Docker and push access to ECR, and someone without them uses the `ENGINE_IMAGE` that whoever ran it gives them, from a repository the cluster's nodes can pull from. The image carries the ModelExpress client package for `MODELEXPRESS=on`, pinned by version and wheel hash; with `MODELEXPRESS=off` nothing uses it:
 
 ```bash
 export ENGINE_IMAGE="$(./1.build-image.sh | tail -n 1)"
@@ -143,6 +143,8 @@ NODE_NAMES="$FIRST_NODES" ./2.stage-model.sh "$MODEL_NAME" "$INSTANCE_TYPE"
 kubectl -n "$NAMESPACE" rollout status daemonset/model-stager-ergo --timeout=90m
 NODE_NAMES= STAGE_WEIGHTS=no ./2.stage-model.sh "$MODEL_NAME" "$INSTANCE_TYPE"
 ```
+
+Nodes staged with `STAGE_WEIGHTS=no` alone cannot start any engine: each needs a serving engine of its `TP_SIZE` to take the weights from. Nothing steers an engine to a node that holds the weights, so for an `apply` after which no engine of a `TP_SIZE` would be serving (the first `apply` of a layout, a change of `TP_SIZE`, or replacing the only engine of a `TP_SIZE`), set `NODE_NAMES="$FIRST_NODES"` for that `apply`, and leave it unset for the later ones that add engines. With `MODELEXPRESS=on`, `3.deploy.sh apply` warns when the nodes the layout may use have a Ready config-only stager, none has a Ready full stager, and no engine of the `TP_SIZE` is Ready; it reads only the stager pods of `NAMESPACE`.
 
 A stager that cannot start waits rather than fails: with `NVME_HOST_PATH` missing its pod stays in `ContainerCreating`, and without egress to Hugging Face or PyPI it restarts. If `kubectl -n "$NAMESPACE" get pods -l app=model-stager` shows either after a minute or two, look at the pod's events and log.
 
@@ -308,7 +310,7 @@ The ModelExpress server and the engines' ModelExpress listeners (NIXL metadata o
 ### Limits
 
 - A source has to match the engine's `TP_SIZE`. The first engine of each `TP_SIZE` reads from NVMe, and so do engines that start together before any of them serves, such as every engine of a new layout.
-- Every engine waits for its node's staged files (`wait-for-weights`, step 2) and reads its `config.json` and tokenizer from them. On a node staged with `STAGE_WEIGHTS=no`, an engine that finds no source has no weights to fall back to: its ranks log `No RDMA source available`, the container exits with `No loading strategy succeeded` and restarts until an engine of its `TP_SIZE` and revision serves; an engine started there with `MODELEXPRESS=off` refuses to start. Stage the weights in full on the nodes where the first engine of each `TP_SIZE` starts.
+- Every engine waits for its node's staged files (`wait-for-weights`, step 2) and reads its `config.json` and tokenizer from them. On a node staged with `STAGE_WEIGHTS=no`, an engine that finds no source has no weights to fall back to: its ranks log `No RDMA source available`, the container exits with `No loading strategy succeeded` and restarts until an engine of its `TP_SIZE` and revision serves; an engine started there with `MODELEXPRESS=off` refuses to start. Nothing places the first engine of a `TP_SIZE` on a node that holds the weights: an `apply` that leaves no serving engine of a `TP_SIZE` (a new layout, a change of `TP_SIZE`, or replacing the only engine of that `TP_SIZE`) can put every engine on configuration-only nodes, and none of them then serves. Run such an `apply` with `NODE_NAMES` set to nodes staged in full (step 2); `3.deploy.sh` warns when it sees only configuration-only stagers on the nodes it may use.
 - One server pod keeps the index in memory. When it restarts, the engines register again after their next heartbeats are refused; until then a new engine finds no source and reads from NVMe.
 - An engine that is not Ready within 30 minutes of loading its weights does not publish itself.
 - At `TP_SIZE=4` an engine gets four of the node's GPUs and four of its EFA devices, which the GPU and EFA device plugins allocate separately; on the nodes used they were not always on the same CPU socket. ModelExpress pins each GPU to the nearest of the EFA devices the pod has. A rank whose nearest device is on the other CPU socket receives more slowly: in the runs of pd 2+2 on the nodes used, the slowest rank of an added engine received at 51.6 to 123.9 Gb/s, against 382 Gb/s per rank at `TP_SIZE=8`. ModelExpress logs such a rank as `CROSS-SOCKET` when the engine starts. At `TP_SIZE=8` every GPU has its own device on its socket.
@@ -351,6 +353,7 @@ Four settings come with it:
 | Symptom | Cause and fix |
 |---|---|
 | An engine pod stays in `Init` and its `wait-for-weights` log repeats `waiting` | The weights are not staged on that node. Check that a stager pod runs on the node and is Ready; the stager needs the same `TOLERATIONS` and `NODE_NAMES` as the engines |
+| `3.deploy.sh apply` prints `warning: the nodes this layout may use are staged with STAGE_WEIGHTS=no` | No node the layout may use is known to hold the weights and no engine of its `TP_SIZE` serves, so its engines may find no source and restart with `No loading strategy succeeded`. Apply again with `NODE_NAMES` set to nodes staged in full (step 2); the warning reads only the stager pods of `NAMESPACE`, so it also appears when the full stager was removed after staging |
 | A stager pod fails with `Staging FAILED: ... is the instance-store NVMe mounted there?` | `NVME_HOST_PATH` is on the root volume or is not mounted. Mount the instance store there (see [Prerequisites](#prerequisites)) |
 | Engine pods stay `Pending` with `didn't match pod topology spread constraints` | Fewer free nodes than engines of one role. Set `NODE_NAMES` to nodes this layout may use, or lower the replica count |
 | `./3.deploy.sh apply` stops with `not enough GPUs` | The nodes `NODE_NAMES` selects (or every node of `INSTANCE_TYPE`) could not hold the layout's engines even if empty. Nothing was changed |

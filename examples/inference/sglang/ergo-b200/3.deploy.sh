@@ -214,7 +214,7 @@ np_enforced() {
     local i r
     for i in 1 2 3; do
         k delete pod ergo-b200-np-check --ignore-not-found --wait=true > /dev/null
-        np_check_pod | k create -f - > /dev/null
+        np_check_pod | k create -f - > /dev/null || return 2
         if ! k wait pod/ergo-b200-np-check --for=jsonpath='{.status.phase}'=Succeeded --timeout=5m > /dev/null 2>&1; then
             k delete pod ergo-b200-np-check --ignore-not-found --wait=false > /dev/null
             return 2
@@ -228,6 +228,25 @@ np_enforced() {
         esac
     done
     return 1
+}
+# With MODELEXPRESS=on, an engine on a node staged with STAGE_WEIGHTS=no
+# starts only from a serving engine of its TP_SIZE. The stagers' readiness
+# follows the node's marker, so their pods show, within what a namespace
+# admin can list, which nodes hold the weights. Warn when this namespace
+# stages configuration files only on the nodes this layout may use, no full
+# stager there is Ready, and no engine of this TP_SIZE is Ready.
+weights_check() {
+    local sfx ready
+    sfx=$(echo "$MODEL_NAME" | tr '[:upper:]._' '[:lower:]--' | cut -c1-40)
+    stager_nodes() {
+        k get pods -l "app=model-stager,model=$1" -o jsonpath='{range .items[*]}{.spec.nodeName}{" "}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' 2>/dev/null |
+            awk -v names=",${NODE_NAMES:-}," '$2 == "True" && (names == ",," || index(names, "," $1 ",")) {print $1}'
+    }
+    [ -n "$(stager_nodes "$sfx-config")" ] || return 0
+    [ -z "$(stager_nodes "$sfx")" ] || return 0
+    ready=$(k get deployment -l "app=ergo-b200,tp-size=$TP_SIZE" -o jsonpath='{range .items[*]}{.status.readyReplicas}{"\n"}{end}' 2>/dev/null | awk '$1 > 0' | head -n 1)
+    [ -z "$ready" ] || return 0
+    echo "3.deploy.sh: warning: the nodes this layout may use are staged with STAGE_WEIGHTS=no (model-stager-$sfx-config is Ready there), no full stager (model-stager-$sfx) is Ready on them, and no engine of TP_SIZE=$TP_SIZE is Ready to be a source. If none of these nodes holds the weights, no engine can start: set NODE_NAMES to nodes staged in full for this apply (README, ModelExpress, Limits)" >&2
 }
 
 render() {
@@ -392,19 +411,31 @@ case "$action" in
         # The `k apply -f "$out"` below applies it again, unchanged: the
         # rendered layout includes it, as `render` prints it.
         if [ "$MODELEXPRESS" = on ]; then
+            had_server=$(k get deployment ergo-b200-modelexpress -o name --ignore-not-found)
             modelexpress | k apply -f -
             k rollout status deployment/ergo-b200-modelexpress --timeout=5m \
                 || die "the ModelExpress server was not Ready within 5 minutes (kubectl -n $NAMESPACE describe pod -l app=ergo-b200-modelexpress); no engine was changed"
             [ "$ENGINE_API_ACCESS" = all ] || k delete networkpolicy ergo-b200-modelexpress-api --ignore-not-found
-            # A server that any pod can reach is not left running. The
-            # NetworkPolicies stay: they still guard the engines of an earlier
-            # apply, and MODELEXPRESS=off and 5.cleanup.sh remove them.
+            # A server that a pod which is not an engine reached is removed.
+            # When the check proves nothing (its pod did not run, or got
+            # neither answer), only a server this apply created is removed:
+            # one that an earlier apply checked serves the running engines.
+            # The NetworkPolicies stay: they still guard those engines, and
+            # MODELEXPRESS=off and 5.cleanup.sh remove them.
             if np_enforced; then r=0; else r=$?; fi
-            if [ "$r" != 0 ]; then
+            if [ "$r" = 1 ]; then
                 k delete deployment,service -l app=ergo-b200-modelexpress --ignore-not-found > /dev/null
-                [ "$r" != 1 ] || die "a pod that is not an engine reached the ModelExpress server on port 8001: the cluster's network plugin does not enforce NetworkPolicy, which MODELEXPRESS=on needs (see the README's Prerequisites); the server was removed and no engine was changed"
-                die "could not check that NetworkPolicy is enforced: the check pod ergo-b200-np-check did not finish within 5 minutes, or got neither a timeout nor a connection (kubectl -n $NAMESPACE get events; the pod takes TOLERATIONS); the server was removed and no engine was changed"
+                die "a pod that is not an engine reached the ModelExpress server on port 8001: the cluster's network plugin does not enforce NetworkPolicy, which MODELEXPRESS=on needs (see the README's Prerequisites); the server was removed and no engine was changed"
+            elif [ "$r" != 0 ]; then
+                if [ -z "$had_server" ]; then
+                    k delete deployment,service -l app=ergo-b200-modelexpress --ignore-not-found > /dev/null
+                    kept="the server this apply created was removed"
+                else
+                    kept="the server of the earlier apply was kept"
+                fi
+                die "could not check that NetworkPolicy is enforced: the check pod ergo-b200-np-check was not created, did not finish within 5 minutes, or got neither a timeout nor a connection (kubectl -n $NAMESPACE get events; the pod takes TOLERATIONS); $kept and no engine was changed"
             fi
+            weights_check
         fi
         # Engines of a role this layout does not use, or of another TP_SIZE,
         # would keep holding GPUs: a rolling update with maxSurge 0 cannot
