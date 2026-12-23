@@ -1,0 +1,3 @@
+commit 81e0c676a179104c3e334baf373d317894667c19
+agg1-first expect=agg:disk/0/0/0/no-caches/True got=agg:disk/0/0/0/no-caches/True agg(ranks=8,load_s=26.44,min_gbps=None,caches=-,autotune_s=164,ready=2026-12-22 10:15:03,published=2026-12-22 10:15:07,start_to_ready_s=311) PASS
+agg2-added expect=agg:p2p/8/1/636.4/caches/True got=agg:p2p/8/1/636.4/caches/True agg(ranks=8,load_s=5.76,min_gbps=382.4,caches=deep_gemm_cache,flashinfer_cache,triton_cache,autotune_s=50,ready=2026-12-22 10:18:28,published=2026-12-22 10:18:32,start_to_ready_s=171) PASS

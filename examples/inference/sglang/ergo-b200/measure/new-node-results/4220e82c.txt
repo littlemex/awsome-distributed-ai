@@ -1,0 +1,14 @@
+commit 4220e82cb67aafc4c5e7f124a45601c5158350e2 new node 14 pods before
+raid0 8 disks -> /dev/md0 at /mnt/k8s-disks/0: 3.9 s
+serving ergo-b200-agg-75b45d5cdd-kx5lh greedy 11a51bb42a0efd8f
+serving ergo-b200-agg-75b45d5cdd-rq48w greedy 11a51bb42a0efd8f
+stage-config STAGE_WEIGHTS=no 24.8 s: Staged 15 files, 0 GiB, in 2 s
+on pod=ergo-b200-agg-new-node-57db99c4-zkfqr scheduled_to_ready_s=182 {"pod": "ergo-b200-agg-new-node-57db99c4-zkfqr", "role": "agg", "tp_size": "8", "weights": "p2p", "ranks": 8, "load_s": 5.56, "received_gb": 636.4, "min_gbps": 383.5, "candidates": "16/2", "artifacts": ["deep_gemm_cache", "flashinfer_cache", "triton_cache"], "autotune_s": 51, "ready_at": "2026-12-23 00:49:44", "published_at": "2026-12-23 00:49:45", "published_after_ready": true, "start_to_ready_s": 182}
+on pulled: Container image "<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/ergo-sglang@sha256:8c1f3424dce400d917c5b71455a277b69d615e00c762700163ac4cbffdb09f56" already present on machine and can be accessed by the pod | Container image "<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/ergo-sglang@sha256:8c1f3424dce400d917c5b71455a277b69d615e00c762700163ac4cbffdb09f56" already present on machine and can be accessed by the pod | 
+on greedy 11a51bb42a0efd8f
+stage-full 235.7 s: Staged 80 files, 583 GiB, in 212 s
+drop_caches on the new node
+off pod=ergo-b200-agg-new-node-d5f7b55d7-xmzmg scheduled_to_ready_s=382 {"pod": "ergo-b200-agg-new-node-d5f7b55d7-xmzmg", "role": "agg", "tp_size": "8", "weights": "none", "ranks": 0, "load_s": 34.77, "received_gb": 0, "min_gbps": null, "candidates": null, "artifacts": [], "autotune_s": 181, "ready_at": "2026-12-23 01:01:06", "published_at": null, "published_after_ready": null, "start_to_ready_s": 382}
+off pulled: Container image "<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/ergo-sglang@sha256:8c1f3424dce400d917c5b71455a277b69d615e00c762700163ac4cbffdb09f56" already present on machine and can be accessed by the pod | Container image "<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/ergo-sglang@sha256:8c1f3424dce400d917c5b71455a277b69d615e00c762700163ac4cbffdb09f56" already present on machine and can be accessed by the pod | 
+off greedy 11a51bb42a0efd8f
+done

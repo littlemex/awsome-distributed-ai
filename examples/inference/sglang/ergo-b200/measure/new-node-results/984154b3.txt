@@ -1,0 +1,8 @@
+raid0 8 instance-store disks -> /dev/md0 ext4 at /mnt/k8s-disks/0: 3.8 s
+pulled ergo-sglang@sha256:8c1f3424dce4... in 7m7.868s, image size 16812282504 bytes
+stage-config STAGE_WEIGHTS=no exit=0 s=32.7 Staged 15 files, 0 GiB, in 2 s
+on   scheduled_to_ready_s=171 {"weights": "p2p", "ranks": 8, "load_s": 5.49, "received_gb": 636.4, "min_gbps": 383.1, "candidates": "16/2", "artifacts": ["deep_gemm_cache", "flashinfer_cache", "triton_cache"], "autotune_s": 50, "published_after_ready": true, "start_to_ready_s": 171}
+stage-full exit=0 s=313.6 Staged 80 files, 583 GiB, in 297 s
+drop_caches on the node
+off  scheduled_to_ready_s=361 {"weights": "none", "ranks": 0, "load_s": 34.22, "received_gb": 0, "artifacts": [], "autotune_s": 168, "published_at": null, "start_to_ready_s": 361}
+greedy 11a51bb42a0efd8f from each of: the first engine, the second engine (p2p), the on engine of the new node, the off engine of the new node
