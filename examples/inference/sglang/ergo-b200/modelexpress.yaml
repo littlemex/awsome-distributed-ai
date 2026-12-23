@@ -1,0 +1,209 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+#
+# The NVIDIA ModelExpress metadata server of a layout deployed with
+# MODELEXPRESS=on, and the NetworkPolicies that go with it. An engine that
+# has loaded its weights and passed its own /health publishes, rank by rank,
+# where its weight tensors are in GPU memory; a later engine of the same model
+# and TP_SIZE asks this server for such a source and pulls the tensors from
+# that engine's GPUs over EFA instead of reading them from NVMe. The server
+# keeps that index in a Redis sidecar that listens only inside the pod, in
+# memory only: it is rebuilt from the engines' heartbeats, not a store.
+# 3.deploy.sh renders and applies this file only when MODELEXPRESS=on, and
+# removes it when MODELEXPRESS=off; 5.cleanup.sh removes it with the rest.
+# Placeholders are ${TPL_*}, filled by 3.deploy.sh.
+#
+# Neither the server nor the engines' ModelExpress listeners authenticate a
+# caller, so the policies below limit who can reach them. They are enforced
+# where the cluster's network plugin enforces NetworkPolicy.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ergo-b200-modelexpress
+  labels:
+    app: ergo-b200-modelexpress
+spec:
+  type: ClusterIP
+  selector:
+    app: ergo-b200-modelexpress
+  ports:
+  - name: grpc
+    port: 8001
+    targetPort: 8001
+---
+# Only the engines may reach the server. Redis listens on the pod's loopback
+# address and is not reachable from outside the pod at all.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ergo-b200-modelexpress
+  labels:
+    app: ergo-b200-modelexpress
+spec:
+  podSelector:
+    matchLabels:
+      app: ergo-b200-modelexpress
+  policyTypes: ["Ingress"]
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: ergo-b200
+    ports:
+    - port: 8001
+---
+# The engines: every port, among them ModelExpress's NIXL metadata listener
+# (5555 + GPU index) and worker gRPC (6555 + GPU index), the KV bootstrap port
+# 8998 and NIXL's own listeners for the KV transfer, admits the engines of this
+# namespace. The weight and KV transfers themselves are RDMA over EFA and do
+# not pass through the pod network.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ergo-b200-modelexpress-engines
+  labels:
+    app: ergo-b200-modelexpress
+spec:
+  podSelector:
+    matchLabels:
+      app: ergo-b200
+  policyTypes: ["Ingress"]
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: ergo-b200
+---
+# Port 30000 of the engines (the API, /health, /metrics) from anywhere, as with
+# MODELEXPRESS=off: the router, the kubelet's probes, the harness's reads of
+# /metrics through the API server, and a cluster's Prometheus reach it from
+# addresses no pod selector names. Policies add up, so a narrower one of your
+# own cannot take this one back: with ENGINE_API_ACCESS=own, 3.deploy.sh leaves
+# this document out and deletes it, and your own policy decides who reaches
+# port 30000.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ergo-b200-modelexpress-api
+  labels:
+    app: ergo-b200-modelexpress
+spec:
+  podSelector:
+    matchLabels:
+      app: ergo-b200
+  policyTypes: ["Ingress"]
+  ingress:
+  - ports:
+    - port: 30000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ergo-b200-modelexpress
+  labels:
+    app: ergo-b200-modelexpress
+spec:
+  replicas: 1
+  # The index lives in this one pod's Redis; a second pod would split it.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ergo-b200-modelexpress
+  template:
+    metadata:
+      labels:
+        app: ergo-b200-modelexpress
+    spec:
+      # On a node of INSTANCE_TYPE, and on MX_SERVER_NODE if set, but not
+      # limited to NODE_NAMES: with strategy Recreate, a change of NODE_NAMES
+      # between applies would otherwise replace the server and empty its index.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: node.kubernetes.io/instance-type
+                operator: In
+                values:
+                - ${TPL_INSTANCE_TYPE}
+                - ml.${TPL_INSTANCE_TYPE}
+              ${TPL_MX_SERVER_NODE_EXPR}
+      tolerations: ${TPL_TOLERATIONS}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+      # A sidecar (restartPolicy Always): it starts, and passes its startup
+      # probe, before the server, and stops after it. The probe runs inside the
+      # pod; an httpGet or tcpSocket probe would come from the node and could
+      # not reach the pod's loopback address.
+      - name: redis
+        image: docker.io/library/redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        imagePullPolicy: IfNotPresent
+        restartPolicy: Always
+        args: ["--bind", "127.0.0.1", "--protected-mode", "yes", "--save", "", "--appendonly", "no"]
+        securityContext:
+          # The image's redis user.
+          runAsUser: 999
+          runAsGroup: 999
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        startupProbe:
+          exec:
+            command: ["redis-cli", "ping"]
+          periodSeconds: 1
+          failureThreshold: 30
+        # A restarted Redis is empty; the engines register again with their
+        # next heartbeats, as after a restart of the server.
+        livenessProbe:
+          exec:
+            command: ["redis-cli", "ping"]
+          periodSeconds: 10
+        resources:
+          requests:
+            cpu: 500m
+            memory: 1Gi
+          limits:
+            memory: 2Gi
+      containers:
+      # ai-dynamo/modelexpress v0.9.0, as in its own example
+      # (examples/p2p_transfer_k8s/server/redis_backend).
+      - name: server
+        image: nvcr.io/nvidia/ai-dynamo/modelexpress-server:0.9.0@sha256:00d6172f54fbc6be1982a42bff41664490c35b507a4a83b54f6c1f06bccce71e
+        imagePullPolicy: IfNotPresent
+        env:
+        - name: MX_METADATA_BACKEND
+          value: redis
+        - name: REDIS_URL
+          value: redis://127.0.0.1:6379
+        ports:
+        - containerPort: 8001
+          name: grpc
+        securityContext:
+          # The image's own user.
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        readinessProbe:
+          tcpSocket:
+            port: 8001
+          periodSeconds: 5
+        livenessProbe:
+          tcpSocket:
+            port: 8001
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        resources:
+          requests:
+            cpu: "2"
+            memory: 4Gi
+          limits:
+            memory: 8Gi

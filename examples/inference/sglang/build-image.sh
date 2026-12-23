@@ -13,6 +13,8 @@
 #   EFA_VERSION     AWS EFA installer version
 #   NIXL_VERSION    reinstall nixl and nixl-cu13 at this version (empty keeps
 #                   the base image's own NIXL)
+#   EXTRA_REQUIREMENTS  hash-locked pip requirement lines of extra packages,
+#                   installed without their dependencies (empty: none)
 #   ALGORITHM_NAME  ECR repository name
 #   IMAGE_TAG       tag to push (default: a timestamp)
 #   AWS_REGION      region of the ECR repository (default: AWS_DEFAULT_REGION,
@@ -32,6 +34,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 BASE_IMAGE="${BASE_IMAGE:-lmsysorg/sglang:v0.5.12.post1-cu130}"
 EFA_VERSION="${EFA_VERSION:-1.47.0}"
 NIXL_VERSION="${NIXL_VERSION:-}"
+EXTRA_REQUIREMENTS="${EXTRA_REQUIREMENTS:-}"
 algorithm_name="${ALGORITHM_NAME:-sgl-dev-cu13}"
 dockerfilename=Dockerfile.efa
 
@@ -58,21 +61,24 @@ docker build \
     --build-arg BASE_IMAGE="${BASE_IMAGE}" \
     --build-arg EFA_VERSION="${EFA_VERSION}" \
     --build-arg NIXL_VERSION="${NIXL_VERSION}" \
+    --build-arg EXTRA_REQUIREMENTS="${EXTRA_REQUIREMENTS}" \
     -t "${algorithm_name}" -f "${dockerfilename}" .
 
 # Report what got baked in (importlib.metadata avoids importing torch/CUDA on a
 # GPU-less build host). nixl-cu13 carries the CUDA 13 backend and is a separate
 # distribution from nixl, so both are listed; absent packages print "-".
+# Each package of EXTRA_REQUIREMENTS is listed after them.
 echo "versions baked into ${algorithm_name}:" >&2
+extra_names=$(printf '%s\n' "${EXTRA_REQUIREMENTS}" | sed -n 's/^\([A-Za-z0-9._-]*\)==.*/\1/p' | paste -sd ' ' -)
 docker run --rm --entrypoint python3 "${algorithm_name}" -c '
-import importlib.metadata as m
+import importlib.metadata as m, sys
 def v(p):
     try:
         return m.version(p)
     except m.PackageNotFoundError:
         return "-"
-print("  " + " | ".join(p + " " + v(p) for p in ("nixl", "nixl-cu13", "sglang")))
-' >&2
+print("  " + " | ".join(p + " " + v(p) for p in ("nixl", "nixl-cu13", "sglang", *sys.argv[1:])))
+' ${extra_names} >&2
 
 # NCCL turns NCCL_NET_PLUGIN=ofi into libnccl-net-ofi.so. Without the setting,
 # an image whose aws-ofi-nccl package has no libnccl-net.so (the NGC package,
