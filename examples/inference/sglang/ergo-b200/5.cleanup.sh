@@ -23,6 +23,11 @@ echo "5.cleanup.sh: deleting in context $(kubectl config current-context), names
 k delete deployment,service -l app=ergo-b200 --ignore-not-found
 k delete deployment,service,serviceaccount,role,rolebinding -l app=ergo-b200-router --ignore-not-found
 k delete deployment,service,configmap,networkpolicy -l app=ergo-b200-tempo --ignore-not-found
+# The engines keep ModelExpress's listeners until their pods are gone, so the
+# server's NetworkPolicies go only after that, as in 3.deploy.sh apply.
+if [ -n "$(k get pods -l app=ergo-b200 -o name)" ]; then
+    k wait --for=delete pod -l app=ergo-b200 --timeout=10m
+fi
 k delete deployment,service,networkpolicy -l app=ergo-b200-modelexpress --ignore-not-found
 k delete job -l app=ergo-harness --ignore-not-found
 k delete configmap ergo-harness ergo-harness-lock --ignore-not-found

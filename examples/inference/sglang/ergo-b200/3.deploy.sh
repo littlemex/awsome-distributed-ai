@@ -108,8 +108,11 @@ MX_SERVER_NODE=${MX_SERVER_NODE:-}
 if [ -n "$MX_SERVER_NODE" ]; then
     [[ "$MX_SERVER_NODE" =~ ^[a-z0-9.-]+$ ]] || die "MX_SERVER_NODE must be one node name"
     MX_SERVER_NODE_EXPR="- {key: kubernetes.io/hostname, operator: In, values: [\"$MX_SERVER_NODE\"]}"
+    # The NetworkPolicy check pod of apply runs there too.
+    NP_CHECK_NODE="nodeSelector: {kubernetes.io/hostname: \"$MX_SERVER_NODE\"}"
 else
     MX_SERVER_NODE_EXPR=""
+    NP_CHECK_NODE=""
 fi
 
 # role:replicas pairs of the layout.
@@ -186,6 +189,7 @@ spec:
   restartPolicy: Never
   automountServiceAccountToken: false
   tolerations: ${TOLERATIONS}
+  ${NP_CHECK_NODE}
   securityContext:
     runAsNonRoot: true
     runAsUser: 1000
